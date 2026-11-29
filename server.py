@@ -5362,6 +5362,10 @@ class H(BaseHTTPRequestHandler):
         if p in ("/api/start", "/api/report", "/api/claim") and b.get("kid") and b.get("chore") in chores \
                 and not is_here(chores[b["chore"]], c, b["kid"]):
             return self.send(409, {"error": "that one is at the other house"})
+        if p == "/api/resume" and b.get("kid"):
+            paused_chore_ = b.get("chore") or (st.get("paused", {}).get(b["kid"]) or {}).get("chore")
+            if paused_chore_ in chores and not is_here(chores[paused_chore_], c, b["kid"]):
+                return self.send(409, {"error": "that saved job is at the other house"})
         if p == "/api/robot_seen":   # a grown-up says where a robot really is: the locator's best evidence (and a lesson)
             robots_ = list(((HOUSE.get("robot_locator") or {}).get("robots") or {}))
             vac_ = b.get("vacuum") or (robots_[0] if len(robots_) == 1 else None)

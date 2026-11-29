@@ -501,7 +501,7 @@ function actLines(who){var out=[],now=Date.now()/1000,CH=function(id){return S.c
   if(who==="adult")return out;
   (S.timers||[]).forEach(function(t){var end=t.start+t.minutes*60;if(t.kid===who&&end>now)out.push(E("1f97d")+' VR <span class="cdk" data-ready="'+end+'">'+Math.floor((end-now)/60)+":"+("0"+Math.floor((end-now)%60)).slice(-2)+'</span>')});
   var A=(S.active||{})[who];if(A){var c=CH(A.chore);out.push(E(c.icon)+' '+jobName(A,c)+(A.notimer?'':' '+E("23f1")+'<span class="cdu" data-since="'+A.ts+'"></span>'))}
-  var P=(S.paused||{})[who];if(P&&!A){var c2=CH(P.chore);out.push(E("23f8")+' '+E(c2.icon)+' '+jobName(P,c2))}
+  var P=(S.paused||{})[who];if(P&&!A){var c2=CH(P.chore);if(here(c2,who))out.push(E("23f8")+' '+E(c2.icon)+' '+jobName(P,c2))}
   return out}
 /* bedtime: at bedtime or when a grown-up presses Bedtime, ordinary chores and rewards stop. The
    bedtime_ok routine remains: teeth nightly, plus shower when its per-kid two-day window is due. */
@@ -829,7 +829,7 @@ function renderKid(){
   var ordered=mine.filter(function(h){return h.status==="pending"}).concat(mine.filter(function(h){return h.status!=="pending"})).slice(0,40);
   var HPER=4,hpages=Math.max(1,Math.ceil(ordered.length/HPER));if(HP>=hpages)HP=hpages-1;
   var shown=ordered.slice(HP*HPER,HP*HPER+HPER);
-  var hh="",pzh="",PZS=(S.paused_all||[]).filter(function(z){return z.kid===kid});
+  var hh="",pzh="",PZS=(S.paused_all||[]).filter(function(z){var pc=S.config.chores.find(function(x){return x.id===z.chore})||{};return z.kid===kid&&here(pc,kid)});
   PZS.forEach(function(PZ,i){var pc=S.config.chores.find(function(x){return x.id===PZ.chore})||{icon:"2b50",name:PZ.chore};
     pzh+='<div class="h" data-pzrow="'+i+'" style="background:#ede7f6"><span class="ic">'+E(pc.icon)+'</span><span style="font-size:16px;font-weight:800">'+E("23f8")+' '+jobName(PZ,pc)+' &middot; held until finished</span><span class="s">'+E("25b6")+'</span></div>'});
   shown.forEach(function(r){
@@ -1407,6 +1407,8 @@ function openNews(){L("news_open");openDetail("news")}
 function remindJob(k,lastUse){var PZ=(S.paused||{})[k],A=(S.active||{})[k],it=PZ||A;
   if(!it)Object.keys(S.active||{}).forEach(function(x){var a=S.active[x];if(!it&&(a.team||[]).indexOf(k)>=0&&(S.config.chores.find(function(c){return c.id===a.chore})||{}).remind)it=A=a});   // still on a team letter
   if(!it)return false;
+  var localChore=S.config.chores.find(function(x){return x.id===it.chore})||{};
+  if(!here(localChore,k))return false;   // keep another household's saved job without nagging or resuming it here
   var since=Math.max(it.ts||0,lastUse||0),rc=(S.config.chores.find(function(x){return x.id===it.chore})||{}).remind;
   if(S.now-since<900&&!(rc&&!PZ))return false;   // a "remind" job (a letter) asks every time they open their screen
   var c=S.config.chores.find(function(x){return x.id===it.chore})||{icon:"2b50",name:it.chore};L("remind_job",{chore:it.chore,paused:!!PZ,away_min:Math.round((S.now-since)/60)});

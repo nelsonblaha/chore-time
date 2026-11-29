@@ -3411,6 +3411,19 @@ class TwoHouseholds(Case):
         self.assertEqual(self.app.post("/api/start", {"kid": "zoe", "chore": "mom_dishes"})[0], 200)
         self.assertEqual(self.app.post("/api/start", {"kid": "ava", "chore": "mom_dishes"})[0], 409)  # Ava is at Dad's
 
+    def test_saved_job_waits_at_its_house_and_cannot_resume_elsewhere(self):
+        self.at("mom")
+        self.assertEqual(self.app.post("/api/start", {"kid": "zoe", "chore": "mom_dishes"})[0], 200)
+        self.assertEqual(self.app.post("/api/pause", {"kid": "zoe"})[0], 200)
+
+        self.at("dad")
+        code, reply = self.app.post("/api/resume", {"kid": "zoe", "chore": "mom_dishes"})
+        self.assertEqual(code, 409)
+        self.assertIn("other house", reply["error"])
+
+        self.at("mom")
+        self.assertEqual(self.app.post("/api/resume", {"kid": "zoe", "chore": "mom_dishes"})[0], 200)
+
     def test_login_on_a_known_hub_immediately_uses_that_hubs_house_and_room(self):
         self.at("mom")
         self.s.HUBS["family_hub"] = {"ip": "127.0.0.1", "room": "family_room", "household": "dad"}
