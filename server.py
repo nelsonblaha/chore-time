@@ -339,10 +339,22 @@ def sanitize_packing_progress(game, packer, raw):
         seq = max(0, int(raw.get("seq") or 0))
     except (TypeError, ValueError):
         seq = 0
+    ready = bools("ready", item_ids)
+    checked = checks("checked", item_ids)
+    packed = bools("packed", item_ids)
+    # Later packing stages are durable evidence that the earlier stages happened.
+    # Repair legacy/partial rows here so a packed item cannot leave a phantom gap
+    # in the progress percentage or block completion forever.
+    for item_id, verdict in checked.items():
+        if verdict == "pass":
+            ready[item_id] = True
+    for item_id in packed:
+        ready[item_id] = True
+        checked[item_id] = "pass"
     return {"version": str(game.get("version") or ""), "profile": profile.get("id"), "packer": packer,
             "seq": seq,
-            "phase": phase, "ready": bools("ready", item_ids), "checked": checks("checked", item_ids),
-            "packed": bools("packed", item_ids), "finals": checks("finals", final_ids),
+            "phase": phase, "ready": ready, "checked": checked,
+            "packed": packed, "finals": checks("finals", final_ids),
             "locations": locations}
 
 

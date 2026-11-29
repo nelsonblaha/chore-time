@@ -594,6 +594,25 @@ class PackingRewardGateTests(unittest.TestCase):
                 "packed": {x: True for x in items} if at >= 3 else {},
                 "finals": {"zip": "pass"} if at >= 4 else {}}
 
+    def test_sanitizing_packed_items_repairs_missing_earlier_stages(self):
+        clean = self.app.s.sanitize_packing_progress(
+            self.app.s.HOUSE["packing_game"], "ava",
+            {"version": "trip-test-v1", "profile": "kid", "phase": "pack", "seq": 7,
+             "ready": {}, "checked": {}, "packed": {"shirt": True}})
+
+        self.assertEqual(clean["ready"], {"shirt": True})
+        self.assertEqual(clean["checked"], {"shirt": "pass"})
+        self.assertEqual(clean["packed"], {"shirt": True})
+
+    def test_sanitizing_passed_inspection_repairs_missing_layout_stage(self):
+        clean = self.app.s.sanitize_packing_progress(
+            self.app.s.HOUSE["packing_game"], "ava",
+            {"version": "trip-test-v1", "profile": "kid", "phase": "inspect", "seq": 8,
+             "ready": {}, "checked": {"shirt": "pass"}, "packed": {}})
+
+        self.assertEqual(clean["ready"], {"shirt": True})
+        self.assertEqual(clean["checked"], {"shirt": "pass"})
+
     def test_packing_blocks_rewards_and_ordinary_chores_but_keeps_required_jobs_open(self):
         a = self.app
         self.assertEqual(a.state()["packing_game"]["progress"], {})
