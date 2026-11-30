@@ -947,6 +947,89 @@ class Upstairs(unittest.TestCase):
         self.S("vacuum.up", "cleaning")
         self.assertNotIn("select.select_option", [c[0] for c in self.tick(120)])   # never while it drives
 
+    def map_loads(self, calls):
+        return [c for c in calls if c == ("select.select_option", {"entity_id": "select.up_map", "option": "Upstairs"})]
+
+    def docked_without_a_map(self):
+        self.va.PIN_MAP, self.va.STATUS = True, "sensor.up_status"
+        self.S("sensor.up_status", "charging")
+        self.S("select.up_map", "unknown")            # the robot reports no loaded map at all (map flag 63)
+        self.S("input_boolean.up_autopilot", "off")   # nothing of ours wants to run
+
+    def test_a_definitely_docked_robot_with_no_map_gets_ours_once_then_rarely(self):
+        self.docked_without_a_map()
+        self.assertEqual(len(self.map_loads(self.tick())), 1)
+        quiet = sum(len(self.map_loads(self.tick(60))) for _ in range(28))
+        self.assertEqual(quiet, 0)                    # a load that didn't take is not repeated within 30 min
+        self.assertEqual(len(self.map_loads(self.tick(120))), 1)
+        self.assertEqual(sum(len(self.map_loads(self.tick(600))) for _ in range(11)), 0)   # then 2 h
+        self.assertEqual(len(self.map_loads(self.tick(1200))), 1)
+        self.S("select.up_map", "Upstairs")           # it took: back to normal, a later loss starts over
+        self.assertEqual(self.map_loads(self.tick()), [])
+        self.assertEqual(self.p.D["unknown_pins"], 0)
+        self.S("select.up_map", "unknown")
+        self.assertEqual(len(self.map_loads(self.tick())), 1)
+
+    def test_no_map_is_loaded_unless_the_robot_is_definitely_docked_and_idle(self):
+        self.docked_without_a_map()
+        for e, st in (("sensor.up_status", "washing_the_mop"), ("sensor.up_status", "returning_home"),
+                      ("binary_sensor.up_cleaning", "on"), ("binary_sensor.up_cleaning", "unavailable"),
+                      ("select.up_map", "unavailable")):
+            keep = self.H[e]["state"]
+            self.S(e, st)
+            self.assertEqual(self.map_loads(self.tick()), [], (e, st))
+            self.S(e, keep)
+        self.S("vacuum.up", "returning")
+        self.assertEqual(self.map_loads(self.tick()), [])
+        self.S("vacuum.up", "docked")
+        self.p.D.update(phase="between", groups=[{"mode": "smart_mode", "rooms": ["Hall"]}] * 2, gi=0,
+                        between_since=self.now[0], run_started=self.now[0], pauses=[], saved={})
+        self.occ({"hall": "occupied"})
+        self.assertEqual(self.map_loads(self.tick()), [])   # a run of ours: the clean script handles its map
+
+    def test_a_dispatch_waits_for_a_freshly_loaded_map_to_settle(self):
+        self.docked_without_a_map()
+        self.assertEqual(len(self.map_loads(self.tick())), 1)
+        self.S("select.up_map", "Upstairs")
+        self.button("map_now_on", ["Hall"], "after-load")
+        self.assertNotIn("script.vacuum_clean_rooms", [c[0] for c in self.tick(10)])
+        self.assertIn("settle", self.posts[-1][2]["why"])
+        self.assertIn("script.vacuum_clean_rooms", [c[0] for c in self.tick(self.va.PIN_SETTLE_S)])
+
+    def test_a_held_clean_now_neither_runs_nor_blocks_new_work_and_is_still_withdrawable(self):
+        self.S("input_boolean.up_autopilot", "off")
+        self.button("map_now_on", ["Hall", "Bath"], "old-clean-now")
+        self.va.HELD_REQUESTS = {"old-clean-now": "kept for the owner to decide"}
+        calls = self.tick()
+        self.assertNotIn("script.vacuum_clean_rooms", [c[0] for c in calls])
+        self.assertEqual(self.p.D["manual_queue"], [])
+        self.assertEqual([x["id"] for x in self.p.D["held_manual"]], ["old-clean-now"])
+        shown = self.posts[-1][2]["held_requests"]
+        self.assertEqual((shown[0]["request_id"], shown[0]["rooms"], shown[0]["why"]),
+                         ("old-clean-now", ["Hall", "Bath"], "kept for the owner to decide"))
+        added = self.button("map_now_on", ["Hall"], "new-press")      # new work, not swallowed by the held one
+        self.assertEqual(added["changed"], ["Hall"])
+        launch = [d for svc, d in self.tick(self.va.PIN_SETTLE_S) if svc == "script.vacuum_clean_rooms"]
+        self.assertEqual([d["rooms"] for d in launch], [["Hall"]])
+        removed = self.button("map_now_off", ["Bath"], "withdraw-bath")
+        self.assertIn("Bath", removed["changed"])
+        self.assertEqual(self.p.D["held_manual"][0]["rooms"], ["Hall"])
+
+    def test_a_released_hold_goes_back_to_its_place_in_the_queue(self):
+        self.S("input_boolean.up_autopilot", "off")
+        self.S("vacuum.up", "cleaning")                # busy: nothing launches while the queue is rearranged
+        self.button("map_now_on", ["Hall"], "first")
+        self.tick(5)
+        self.button("map_now_on", ["Bath"], "second")
+        self.va.HELD_REQUESTS = {"first": "kept"}
+        self.tick()
+        self.assertEqual([x["id"] for x in self.p.D["manual_queue"]], ["second"])
+        self.va.HELD_REQUESTS = {}
+        self.tick()
+        self.assertEqual([x["id"] for x in self.p.D["manual_queue"]], ["first", "second"])
+        self.assertNotIn("held", self.p.D["manual_queue"][0])
+        self.assertEqual(self.p.D["held_manual"], [])
+
     def explore_setup(self, here=(True, True)):
         import schedule
         from datetime import date, timedelta

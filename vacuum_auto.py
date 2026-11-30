@@ -40,6 +40,9 @@ MAP_SELECT = MAP_NAME = None
 FLOOR = "downstairs"
 BACKOFF = True
 PIN_MAP = False
+HELD_REQUESTS = {}    # house.json held_requests {request id: why}: a queued clean kept aside until someone decides
+PIN_SETTLE_S = 90     # no dispatch this soon after the robot was asked to load its map
+PIN_UNKNOWN_BACKOFF_S = (30 * 60, 2 * 3600, 8 * 3600, 24 * 3600)   # between loads that left the map unknown
 PROGRESS = CLEAN_TIME = None
 EXPLORE = {}
 SEGMENTS = []
@@ -116,6 +119,8 @@ def configure(v):
     # to find out how untidy it really is; if it gets stuck, that's the proof, and the kids rescue it (a rescue job)
     EXPLORE = v.get("explore") or {}
     PIN_MAP = bool(v.get("pin_map"))   # put the robot back on map_name whenever it sits docked on another map
+    global HELD_REQUESTS
+    HELD_REQUESTS = {str(k): str(why) for k, why in (v.get("held_requests") or {}).items()}
     BACKOFF = v.get("failed_start_backoff", True)   # false while someone is fixing the robot: retry every window
     FLOOR = v.get("floor") or OCC.get("floor") or "downstairs"   # for the status sentence
     UNTIDY_BLOCKS, SMART = bool(v.get("untidy_blocks")), v.get("smart_mode")
@@ -877,6 +882,16 @@ class Pilot:
             if item.get("rooms"):
                 kept.append(item)
         D["manual_queue"] = kept
+        held = []
+        for item in D.get("held_manual") or []:     # a held request is withdrawn by the same gesture
+            removed = set(item.get("rooms") or []) & selected
+            changed.update(removed)
+            item["rooms"] = [room for room in (item.get("rooms") or []) if room not in selected]
+            if item["rooms"]:
+                held.append(item)
+            elif removed:
+                self.log("manual_held_withdrawn", request_id=item.get("id"), rooms=sorted(removed))
+        D["held_manual"] = held
 
         # A launched command cannot be surgically edited.  Let its current group finish, but remove deselected rooms
         # from every not-yet-launched group so they cannot run later or retry.
@@ -1658,6 +1673,8 @@ class Pilot:
         item = q[0]
         if now < item.get("next_attempt", 0):
             return "retrying at %s" % datetime.fromtimestamp(item["next_attempt"]).strftime("%H:%M")
+        if now - self.D.get("pinned_at", 0) < PIN_SETTLE_S:
+            return "letting the robot's map settle"
         if vs not in ("docked", "idle", "charging"):
             return "waiting for current robot work (%s)" % vs
         if incl == "on":
@@ -1880,6 +1897,7 @@ class Pilot:
             now, include_path=ph == "running" and vs == "cleaning" and D.get("run_kind") != "manual")
         self.publish_presence_pause(pause_signal, now)
         info = {}
+        self.apply_holds(now)
         if ph == "idle":
             # Physical button work is a separate durable FIFO. It always gets first admission, but it never
             # interrupts an autopilot run, a different manual clean, a pause, or a recharge/mop-wash dock break.
@@ -1985,6 +2003,8 @@ class Pilot:
                         else "waiting: can't tell whether %s is empty" % FLOOR)
                 elif now - D.get("last_attempt", 0) <= RETRY_S:
                     info["why"] = "waiting to retry at %s" % hm(D["last_attempt"] + RETRY_S)
+                elif now - D.get("pinned_at", 0) < PIN_SETTLE_S:
+                    info["why"] = "letting the robot's map settle"
                 else:
                     D["last_attempt"] = now
                     if pr:
@@ -2202,13 +2222,58 @@ class Pilot:
         return ph
 
     def pin_map(self, vs, now):
-        """pin_map: docked on another map (the robot picks its newest map by itself), load ours back, once a minute at most"""
+        """pin_map: docked on another map (the robot picks its newest map by itself), load ours back, once a minute at
+        most. A robot that reports no loaded map at all (HA's map select reads unknown) gets ours only while it is
+        definitely docked and idle, and a load that leaves it unknown is retried after 30 min, 2 h, 8 h, then daily:
+        every load can sound, so it must never become a recurring one. Dispatch waits PIN_SETTLE_S after any load."""
         D = self.D
-        other = PIN_MAP and vs == "docked" and self.other_map()
-        if other and now - D.get("pinned_at", 0) > 60:
-            D["pinned_at"] = now
-            self.call("select.select_option", {"entity_id": MAP_SELECT, "option": MAP_NAME})
-            self.log("pin_map", was=other, to=MAP_NAME)
+        if not (PIN_MAP and MAP_SELECT and MAP_NAME) or vs != "docked":
+            return
+        other = self.other_map()
+        if other:
+            if now - D.get("pinned_at", 0) > 60:
+                D["pinned_at"] = now
+                self.call("select.select_option", {"entity_id": MAP_SELECT, "option": MAP_NAME})
+                self.log("pin_map", was=other, to=MAP_NAME)
+            return
+        if self.get(MAP_SELECT).get("state") != "unknown":
+            D["unknown_pins"] = 0           # ours (or the select is unavailable, which no load can fix)
+            return
+        if not self.docked_and_idle():
+            return
+        n = int(D.get("unknown_pins") or 0)
+        if n and now - D.get("pinned_at", 0) < PIN_UNKNOWN_BACKOFF_S[min(n, len(PIN_UNKNOWN_BACKOFF_S)) - 1]:
+            return
+        D["pinned_at"], D["unknown_pins"] = now, n + 1
+        self.call("select.select_option", {"entity_id": MAP_SELECT, "option": MAP_NAME})
+        self.log("pin_map", was="unknown", to=MAP_NAME, attempt=n + 1)
+
+    def docked_and_idle(self):
+        """definitely at rest on the dock: charging (or charged), its cleaning flag off, and no run or request of ours"""
+        D = self.D
+        if D.get("phase") != "idle" or D.get("manual_active"):
+            return False
+        if self.get(IN_CLEAN).get("state") != "off":
+            return False
+        return not STATUS or self.get(STATUS).get("state") in ("charging", "charging_complete")
+
+    def apply_holds(self, now):
+        """house.json held_requests: a queued clean listed there leaves the FIFO for a separate held list, so it neither
+        runs nor blocks other work, a new press for the same room is new work, and the clean-now-off gesture still
+        withdraws it. Unlisted again, it goes back to its place in the queue. The one running now is never moved."""
+        D = self.D
+        queue, held = D.setdefault("manual_queue", []), D.setdefault("held_manual", [])
+        for item in [x for x in queue if x.get("id") in HELD_REQUESTS and x.get("id") != D.get("manual_active")]:
+            queue.remove(item)
+            item["held"] = {"why": HELD_REQUESTS[item["id"]], "since": now}
+            held.append(item)
+            self.log("manual_held", request_id=item.get("id"), rooms=item.get("rooms"), why=item["held"]["why"])
+        for item in [x for x in held if x.get("id") not in HELD_REQUESTS]:
+            held.remove(item)
+            item.pop("held", None)
+            at = next((i for i, x in enumerate(queue) if x.get("created", 0) > item.get("created", 0)), len(queue))
+            queue.insert(at, item)
+            self.log("manual_released", request_id=item.get("id"), rooms=item.get("rooms"), position=at + 1)
 
     def other_map(self):
         """the robot's selected map when it is a different one than our rooms belong to (None when it's ours or unknown);
@@ -2235,6 +2300,10 @@ class Pilot:
                                    "rooms": x.get("rooms"), "attempts": x.get("attempts", 0),
                                    "next_attempt": x.get("next_attempt", 0),
                                    "whole_floor": bool(x.get("whole_floor"))} for x in (D.get("manual_queue") or [])],
+                 "held_requests": [{"request_id": x.get("id"), "gesture": x.get("gesture"), "source": x.get("source"),
+                                    "rooms": x.get("rooms"), "created": x.get("created"),
+                                    "why": (x.get("held") or {}).get("why"), "since": (x.get("held") or {}).get("since")}
+                                   for x in (D.get("held_manual") or [])],
                  "manual_active": D.get("manual_active"),
                  "incomplete": {"rooms": D.get("incomplete") or [], "since": D.get("incomplete_since"),
                                 "why": D.get("incomplete_why")},
