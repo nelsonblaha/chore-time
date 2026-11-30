@@ -3552,6 +3552,52 @@ class FraudProtectionTests(unittest.TestCase):
         self.assertTrue(s.handle_fraud_action("CHORE_FRAUD_CLEAR_" + cleared["id"]))
         self.assertEqual(self.app.state()["balance"]["max"], -3)
 
+
+class TravelPackingLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.app = App()
+        self.addCleanup(self.app.close)
+        self.lifecycle = self.app.dir / "trip-lifecycle.json"
+        self.packing = self.app.dir / "packing-game.json"
+
+    def write_lifecycle(self, status="returned_home", kind="amtrak_feed_actual"):
+        self.lifecycle.write_text(json.dumps({"schema": 1, "updated_at": 1100, "trips": [{
+            "trip_id": "trip-one", "left_home_sched": "2026-12-01T10:00:00-07:00",
+            "status": status, "returned_home_at": 1000,
+            "evidence": {"kind": kind, "at": "2026-12-02T10:00:00-07:00"}}]}))
+
+    def test_actual_return_retires_exact_trip_and_preserves_progress(self):
+        self.write_lifecycle()
+        self.packing.write_text(json.dumps({"travel_trip_id": "trip-one", "activated": True,
+                                            "progress": {"ava": {"packed": {"shirt": True}}}}))
+
+        result = self.app.s.retire_packing_for_returned_trip(self.lifecycle, self.packing, now=1100)
+        saved = json.loads(self.packing.read_text())
+        self.assertEqual(result["status"], "retired")
+        self.assertFalse(saved["activated"])
+        self.assertEqual(saved["progress"]["ava"]["packed"], {"shirt": True})
+        self.assertEqual(saved["retired_by"], "travel_return_home")
+        self.assertEqual(self.app.s.retire_packing_for_returned_trip(
+            self.lifecycle, self.packing, now=1100)["status"], "already_inactive")
+
+    def test_legacy_leave_time_matches_only_after_actual_return_evidence(self):
+        self.write_lifecycle()
+        self.packing.write_text(json.dumps({"activated": True,
+                                            "trip": {"leave": "2026-12-01T10:00:00-07:00"}}))
+        self.assertEqual(self.app.s.retire_packing_for_returned_trip(
+            self.lifecycle, self.packing, now=1100)["status"], "retired")
+        self.assertEqual(json.loads(self.packing.read_text())["travel_trip_id"], "trip-one")
+
+    def test_schedule_or_unconfirmed_return_never_retires_packing(self):
+        self.write_lifecycle(status="return_unconfirmed", kind="travel_confirmed")
+        self.packing.write_text(json.dumps({"travel_trip_id": "trip-one", "activated": True}))
+        self.assertEqual(self.app.s.retire_packing_for_returned_trip(
+            self.lifecycle, self.packing, now=1100)["status"], "no_match")
+        self.write_lifecycle(status="returned_home", kind="scheduled")
+        self.assertEqual(self.app.s.retire_packing_for_returned_trip(
+            self.lifecycle, self.packing, now=1100)["status"], "no_match")
+        self.assertTrue(json.loads(self.packing.read_text())["activated"])
+
 # ---------------------------------------------------------------- pages
 class Pages(unittest.TestCase):
     def test_no_unwrapped_string_plus_or(self):

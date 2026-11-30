@@ -62,6 +62,69 @@ def packing_config():
     return packing_public(value) if isinstance(value, dict) else value
 
 
+def retire_packing_for_returned_trip(lifecycle_path=None, packing_path=None, now=None):
+    """Consume Travel's actual return-home evidence and retire only the matching packing game."""
+    lifecycle_value = lifecycle_path or HOUSE.get("travel_trip_lifecycle_file")
+    packing_value = packing_path or HOUSE.get("packing_game_file")
+    if not lifecycle_value or not packing_value:
+        return {"status": "not_configured"}
+    lifecycle_path = Path(str(lifecycle_value)).expanduser()
+    packing_path = Path(str(packing_value)).expanduser()
+    try:
+        lifecycle = json.loads(lifecycle_path.read_text())
+        game = json.loads(packing_path.read_text())
+    except (OSError, ValueError):
+        return {"status": "unavailable"}
+    if not isinstance(lifecycle, dict) or lifecycle.get("schema") != 1 or not isinstance(game, dict):
+        return {"status": "invalid"}
+    now = time.time() if now is None else float(now)
+    returned = []
+    for trip in lifecycle.get("trips") or []:
+        evidence = trip.get("evidence") if isinstance(trip, dict) else None
+        try:
+            returned_at = float(trip.get("returned_home_at"))
+        except (TypeError, ValueError):
+            continue
+        if (trip.get("status") != "returned_home" or not isinstance(evidence, dict)
+                or evidence.get("kind") not in ("amtrak_feed_actual", "travel_confirmed")
+                or returned_at > now + 300 or not str(trip.get("trip_id") or "")):
+            continue
+        returned.append((trip, returned_at))
+    game_trip = str(game.get("travel_trip_id") or "")
+    leave = str((game.get("trip") or {}).get("leave") or "")
+    match = next(((trip, returned_at) for trip, returned_at in returned
+                  if (game_trip and game_trip == str(trip.get("trip_id")))
+                  or (not game_trip and leave and leave == str(trip.get("left_home_sched") or ""))), None)
+    if not match:
+        return {"status": "no_match"}
+    trip, returned_at = match
+    trip_id = str(trip["trip_id"])
+    if game.get("activated") is not True:
+        return {"status": "already_inactive", "trip_id": trip_id}
+    game["activated"] = False
+    game.setdefault("travel_trip_id", trip_id)
+    game["retired_at"] = returned_at
+    game["retired_by"] = "travel_return_home"
+    with PACKING_LOCK:
+        save_private_json(packing_path, game)
+    return {"status": "retired", "trip_id": trip_id, "returned_home_at": returned_at}
+
+
+def watch_travel_trip_lifecycle():
+    while True:
+        try:
+            result = retire_packing_for_returned_trip()
+            signature = json.dumps(result, sort_keys=True)
+            if signature != GUARD.get("trip_lifecycle_result"):
+                GUARD["trip_lifecycle_result"] = signature
+                ilog({"src": "travel", "action": "packing_return_home", **result})
+            if result.get("status") == "retired":
+                after_change()
+        except Exception as ex:  # noqa: BLE001
+            print("travel lifecycle error", ex, flush=True)
+        time.sleep(30)
+
+
 def departure_display(now=None):
     """Fresh, Travel-owned departure-day snapshot for the household TV page.
 
@@ -9000,6 +9063,8 @@ def start_modules():
         go("grocy-chores", watch_grocy_chores)
         import house_tasks
         go("house-tasks", house_tasks.run, globals())   # the grown-ups' side: due chores, tasks, batteries, context
+    if HOUSE.get("travel_trip_lifecycle_file") and HOUSE.get("packing_game_file"):
+        go("travel-trip-lifecycle", watch_travel_trip_lifecycle)  # actual return home retires the matching packing game
     go("bedtime", watch_bedtime)                 # core: jobs in progress go on hold at bedtime
     return on
 
