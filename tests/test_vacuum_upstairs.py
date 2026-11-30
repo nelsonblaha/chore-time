@@ -118,8 +118,39 @@ class Upstairs(unittest.TestCase):
         self.assertIsNotNone(launch)
         self.assertEqual(sorted(launch["rooms"]), ["Bath", "Bedroom", "Hall", "Study", "Study Closet"])
         self.assertEqual(launch["map_flag"], 1)
-        self.assertIn(("select.select_option", {"entity_id": "select.up_mode", "option": "smart_mode"}), calls)
-        self.assertIn(("vacuum.set_fan_speed", {"entity_id": "vacuum.up", "fan_speed": "smart_mode"}), calls)
+        # mode and suction ride with the dispatch: the clean script sets them after it has verified map and rooms
+        self.assertEqual((launch["mode_select"], launch["cleaning_mode"], launch["fan_speed"]),
+                         ("select.up_mode", "smart_mode", "smart_mode"))
+        self.assertFalse([c for c in calls if c[0] in ("select.select_option", "vacuum.set_fan_speed")])
+
+    def test_a_refused_dispatch_writes_no_setting_to_the_docked_robot(self):
+        """2026-11-28..30 downstairs: the clean script refused a Great Room request (map unverified) 56 times. Each
+        attempt set mode + suction before it and put them back after: four sounds an hour from a docked robot."""
+        self.S("vacuum.up", "docked", fan_speed="balanced")
+        launch, calls = self.run_until_start()
+        self.assertIsNotNone(launch)
+        writes = [c for c in calls if c[0] in ("select.select_option", "vacuum.set_fan_speed", "number.set_value")]
+        for _ in range(30):                                   # the robot never leaves: the run gives up
+            calls = self.tick()
+            writes += [c for c in calls if c[0] in ("select.select_option", "vacuum.set_fan_speed", "number.set_value")]
+            if self.p.D["phase"] == "idle":
+                break
+        self.assertEqual(self.p.D["phase"], "idle")
+        self.assertEqual(writes, [])
+        self.assertEqual(self.p.D["saved"], {"fan": "balanced", "mode": "vacuum"})
+
+    def test_after_a_run_only_the_settings_it_changed_are_put_back(self):
+        self.S("vacuum.up", "docked", fan_speed="balanced")
+        self.run_until_start()
+        self.S("select.up_mode", "smart_mode")                # the script set the run's mode; suction stayed
+        self.calls.clear()
+        self.p.restore_settings(self.p.D["saved"])
+        self.assertEqual(self.calls, [("select.select_option", {"entity_id": "select.up_mode", "option": "vacuum"})])
+        self.S("select.up_mode", "vacuum")
+        self.S("vacuum.up", "docked", fan_speed="max")        # a grown-up turned suction up mid-run
+        self.calls.clear()
+        self.p.restore_settings(self.p.D["saved"])
+        self.assertEqual(self.calls, [("vacuum.set_fan_speed", {"entity_id": "vacuum.up", "fan_speed": "balanced"})])
 
     def test_someone_in_a_bedroom_means_no_run(self):
         self.occ({"bedroom": "still"})

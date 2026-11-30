@@ -1557,9 +1557,12 @@ class Pilot:
             self.log("launch", rooms=[], mode="whole_floor")
             return
         fan = "smart_mode" if gr["mode"] == "smart_mode" else self.tier()
-        self.call("select.select_option", {"entity_id": MODE_SEL, "option": gr["mode"]})
-        self.call("vacuum.set_fan_speed", {"entity_id": VAC, "fan_speed": fan})
-        self.call(CLEAN_SCRIPT, {"vacuum": VAC, "map_flag": MAP_FLAG, "rooms": gr["rooms"]})
+        # The run's mode and suction travel with the dispatch: the clean script sets them only after it has
+        # verified the map and rooms, just before it sends the rooms, and only where they differ. A docked robot
+        # sounds on every setting it receives; set up front, a request the script refused rang it twice an hour
+        # for nothing (2026-11-28..30, a Great Room request refused 56 times).
+        self.call(CLEAN_SCRIPT, {"vacuum": VAC, "map_flag": MAP_FLAG, "rooms": gr["rooms"],
+                                 "mode_select": MODE_SEL, "cleaning_mode": gr["mode"], "fan_speed": fan})
         self.D.update(group_started=now, saw_clean=False, device_task_acknowledged=False, fan=fan, docked_since=0)
         self.log("launch", rooms=gr["rooms"], mode=gr["mode"], fan=fan)
 
@@ -1721,11 +1724,7 @@ class Pilot:
                                                   "the robot got stuck: untidy confirmed, the kids rescue it"
                                                   if D.get("trouble") == "error" else why)
             D["explore"] = False
-        sv = self.D.get("saved") or {}
-        if sv.get("mode") in ("vacuum", "vac_and_mop", "mop", "custom", "smart_mode"):
-            self.call("select.select_option", {"entity_id": MODE_SEL, "option": sv["mode"]})
-        if sv.get("fan"):
-            self.call("vacuum.set_fan_speed", {"entity_id": VAC, "fan_speed": sv["fan"]})
+        self.restore_settings(self.D.get("saved") or {})
         self.call("input_boolean.turn_off", {"entity_id": ACTIVE})
         self.D["runs"] = (self.D["runs"] + [{"start": self.D.get("run_started"), "end": now, "why": why,
                                              "groups": self.D.get("groups"), "pauses": self.D.get("pauses"),
@@ -1733,6 +1732,15 @@ class Pilot:
         self.D.update(phase="idle", groups=[], gi=0, paused_at=0, trouble=None,
                       run_kind=None, manual_active=None)
         self.log("finish", why=why)
+
+    def restore_settings(self, sv):
+        """Give the robot back the mode and suction it had before the run (what a run from its app or dock button
+        uses), writing only a setting the run actually changed: the robot sounds on each one it receives."""
+        if sv.get("mode") in ("vacuum", "vac_and_mop", "mop", "custom", "smart_mode") and \
+                self.get(MODE_SEL).get("state") != sv["mode"]:
+            self.call("select.select_option", {"entity_id": MODE_SEL, "option": sv["mode"]})
+        if sv.get("fan") and (self.get(VAC).get("attributes") or {}).get("fan_speed") != sv["fan"]:
+            self.call("vacuum.set_fan_speed", {"entity_id": VAC, "fan_speed": sv["fan"]})
 
     def return_lights(self, vs, now):
         """Robot heading home for a while (its room reading goes stale off-cleaning): light every room on this
