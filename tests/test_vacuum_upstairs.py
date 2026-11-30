@@ -123,34 +123,75 @@ class Upstairs(unittest.TestCase):
                          ("select.up_mode", "smart_mode", "smart_mode"))
         self.assertFalse([c for c in calls if c[0] in ("select.select_option", "vacuum.set_fan_speed")])
 
-    def test_a_refused_dispatch_writes_no_setting_to_the_docked_robot(self):
-        """2026-11-28..30 downstairs: the clean script refused a Great Room request (map unverified) 56 times. Each
-        attempt set mode + suction before it and put them back after: four sounds an hour from a docked robot."""
+    SETTING_WRITES = ("select.select_option", "vacuum.set_fan_speed", "number.set_value")
+
+    def refused_run(self, meanwhile=None):
+        """A run the robot never takes (the clean script refused it) until the autopilot gives up; `meanwhile`
+        changes the house first. Every setting write from start to idle."""
         self.S("vacuum.up", "docked", fan_speed="balanced")
         launch, calls = self.run_until_start()
         self.assertIsNotNone(launch)
-        writes = [c for c in calls if c[0] in ("select.select_option", "vacuum.set_fan_speed", "number.set_value")]
-        for _ in range(30):                                   # the robot never leaves: the run gives up
-            calls = self.tick()
-            writes += [c for c in calls if c[0] in ("select.select_option", "vacuum.set_fan_speed", "number.set_value")]
+        writes = [c for c in calls if c[0] in self.SETTING_WRITES]
+        if meanwhile:
+            meanwhile()
+        for _ in range(30):
+            writes += [c for c in self.tick() if c[0] in self.SETTING_WRITES]
             if self.p.D["phase"] == "idle":
                 break
         self.assertEqual(self.p.D["phase"], "idle")
-        self.assertEqual(writes, [])
+        return writes
+
+    def test_a_refused_dispatch_writes_no_setting_to_the_docked_robot(self):
+        """2026-11-28..30 downstairs: the clean script refused a Great Room request (map unverified) 56 times. Each
+        attempt set mode + suction before it and put them back after: four sounds an hour from a docked robot."""
+        self.assertEqual(self.refused_run(), [])
         self.assertEqual(self.p.D["saved"], {"fan": "balanced", "mode": "vacuum"})
 
-    def test_after_a_run_only_the_settings_it_changed_are_put_back(self):
+    def test_a_refused_dispatch_leaves_a_mode_that_reads_unavailable_alone(self):
+        """e6689a0 still 'restored' after a refusal whenever the robot's reading differed from the saved one"""
+        self.assertEqual(self.refused_run(lambda: self.S("select.up_mode", "unavailable")), [])
+
+    def test_a_refused_dispatch_never_undoes_settings_a_person_changed_meanwhile(self):
+        def person_in_the_robot_app():
+            self.S("select.up_mode", "vac_and_mop")
+            self.S("vacuum.up", "docked", fan_speed="max")
+        self.assertEqual(self.refused_run(person_in_the_robot_app), [])
+
+    def taken_run(self, meanwhile=None):
+        """A run the robot takes: the script sets what the dispatch carried and sends the rooms, the robot cleans,
+        `meanwhile` happens, it docks and the autopilot finishes. Every setting write after the start."""
         self.S("vacuum.up", "docked", fan_speed="balanced")
-        self.run_until_start()
-        self.S("select.up_mode", "smart_mode")                # the script set the run's mode; suction stayed
-        self.calls.clear()
-        self.p.restore_settings(self.p.D["saved"])
-        self.assertEqual(self.calls, [("select.select_option", {"entity_id": "select.up_mode", "option": "vacuum"})])
-        self.S("select.up_mode", "vacuum")
-        self.S("vacuum.up", "docked", fan_speed="max")        # a grown-up turned suction up mid-run
-        self.calls.clear()
-        self.p.restore_settings(self.p.D["saved"])
-        self.assertEqual(self.calls, [("vacuum.set_fan_speed", {"entity_id": "vacuum.up", "fan_speed": "balanced"})])
+        launch, _ = self.run_until_start()
+        self.assertIsNotNone(launch)
+        self.S("select.up_mode", launch["cleaning_mode"])
+        self.S("vacuum.up", "cleaning", fan_speed=launch["fan_speed"])
+        self.S("binary_sensor.up_cleaning", "on")
+        writes = [c for c in self.tick(10) if c[0] in self.SETTING_WRITES]
+        if meanwhile:
+            meanwhile()
+        self.S("binary_sensor.up_cleaning", "off")
+        self.S("vacuum.up", "docked", fan_speed=self.H["vacuum.up"]["attributes"].get("fan_speed"))
+        for _ in range(40):
+            writes += [c for c in self.tick() if c[0] in self.SETTING_WRITES]
+            if self.p.D["phase"] == "idle":
+                break
+        self.assertEqual(self.p.D["phase"], "idle")
+        return writes
+
+    def test_after_a_run_the_robot_took_the_settings_it_set_are_put_back(self):
+        """the next start from the robot's app, dock button or voice uses the robot's own mode and suction again"""
+        self.assertEqual(self.taken_run(), [
+            ("select.select_option", {"entity_id": "select.up_mode", "option": "vacuum"}),
+            ("vacuum.set_fan_speed", {"entity_id": "vacuum.up", "fan_speed": "balanced"})])
+        self.assertEqual(self.p.D["applied"], {})
+
+    def test_after_a_run_a_setting_a_person_changed_is_theirs(self):
+        self.assertEqual(self.taken_run(lambda: self.S("vacuum.up", "cleaning", fan_speed="max")), [
+            ("select.select_option", {"entity_id": "select.up_mode", "option": "vacuum"})])
+
+    def test_after_a_run_a_setting_that_reads_unknown_is_not_overwritten(self):
+        self.assertEqual(self.taken_run(lambda: self.S("select.up_mode", "unknown")), [
+            ("vacuum.set_fan_speed", {"entity_id": "vacuum.up", "fan_speed": "balanced"})])
 
     def test_someone_in_a_bedroom_means_no_run(self):
         self.occ({"bedroom": "still"})

@@ -59,6 +59,10 @@ UNTIDY_BLOCKS = False   # a room marked untidy (tidy_spaces) is never vacuumed u
 SMART = None     # "always" | "day": the robot's own automatic mode (it picks vacuum/mop per room); night keeps quiet tiers
 
 
+def known_setting(v):
+    return isinstance(v, str) and v.strip() not in ("", "unknown", "unavailable", "none", "None")
+
+
 def configure(v):
     """v = house.json "vacuum" section."""
     global VAC, ROOM_SENSOR, STATUS, BATTERY, ERROR, IN_CLEAN, MODE_SEL, ENABLE, ACTIVE, UPSTAIRS, CLEAN_SCRIPT, MAP_FLAG
@@ -1563,7 +1567,8 @@ class Pilot:
         # for nothing (2026-11-28..30, a Great Room request refused 56 times).
         self.call(CLEAN_SCRIPT, {"vacuum": VAC, "map_flag": MAP_FLAG, "rooms": gr["rooms"],
                                  "mode_select": MODE_SEL, "cleaning_mode": gr["mode"], "fan_speed": fan})
-        self.D.update(group_started=now, saw_clean=False, device_task_acknowledged=False, fan=fan, docked_since=0)
+        self.D.update(group_started=now, saw_clean=False, device_task_acknowledged=False, fan=fan, docked_since=0,
+                      dispatched={"mode": gr["mode"], "fan": fan})
         self.log("launch", rooms=gr["rooms"], mode=gr["mode"], fan=fan)
 
     def explore_rooms(self, on, now):
@@ -1609,7 +1614,7 @@ class Pilot:
             groups = [{"mode": "smart_mode", "rooms": list(rooms)}]
         self.D.update(phase="running", groups=groups, gi=0, run_started=now, paused_at=0, pauses=[], trouble=None,
                       clean_first=0, clean_last=0, saw_clean=False, docked_since=0, docking_since=0,
-                      resume_fallback=False, explore=explore, run_kind=run_kind,
+                      resume_fallback=False, explore=explore, run_kind=run_kind, applied={}, dispatched=None,
                       manual_active=request_id if run_kind == "manual" else None)
         if run_kind == "request":
             # Admission may occur while the floor-level pause signal names a remote resident. Do not carry that
@@ -1724,7 +1729,8 @@ class Pilot:
                                                   "the robot got stuck: untidy confirmed, the kids rescue it"
                                                   if D.get("trouble") == "error" else why)
             D["explore"] = False
-        self.restore_settings(self.D.get("saved") or {})
+        self.restore_settings(self.D.get("saved") or {}, self.D.get("applied") or {})
+        self.D.update(applied={}, dispatched=None)
         self.call("input_boolean.turn_off", {"entity_id": ACTIVE})
         self.D["runs"] = (self.D["runs"] + [{"start": self.D.get("run_started"), "end": now, "why": why,
                                              "groups": self.D.get("groups"), "pauses": self.D.get("pauses"),
@@ -1733,14 +1739,22 @@ class Pilot:
                       run_kind=None, manual_active=None)
         self.log("finish", why=why)
 
-    def restore_settings(self, sv):
-        """Give the robot back the mode and suction it had before the run (what a run from its app or dock button
-        uses), writing only a setting the run actually changed: the robot sounds on each one it receives."""
-        if sv.get("mode") in ("vacuum", "vac_and_mop", "mop", "custom", "smart_mode") and \
-                self.get(MODE_SEL).get("state") != sv["mode"]:
-            self.call("select.select_option", {"entity_id": MODE_SEL, "option": sv["mode"]})
-        if sv.get("fan") and (self.get(VAC).get("attributes") or {}).get("fan_speed") != sv["fan"]:
-            self.call("vacuum.set_fan_speed", {"entity_id": VAC, "fan_speed": sv["fan"]})
+    def restore_settings(self, sv, applied):
+        """Give the robot back the mode and suction it had before the run (what a run from its app, dock button or
+        voice uses). A setting is written back only when this run's robot-acknowledged dispatch changed it and the
+        robot still reports exactly what the run set: a refused request changed nothing, a value read as unknown
+        proves nothing, and one a person changed since is theirs. The robot sounds on every setting it receives."""
+        now_mode = self.get(MODE_SEL).get("state")
+        now_fan = (self.get(VAC).get("attributes") or {}).get("fan_speed")
+        for key, current, entity, svc, field in (
+                ("mode", now_mode, MODE_SEL, "select.select_option", "option"),
+                ("fan", now_fan, VAC, "vacuum.set_fan_speed", "fan_speed")):
+            before, ran = sv.get(key), applied.get(key)
+            if key == "mode" and before not in ("vacuum", "vac_and_mop", "mop", "custom", "smart_mode"):
+                continue
+            if not known_setting(before) or not known_setting(ran) or before == ran or current != ran:
+                continue
+            self.call(svc, {"entity_id": entity, field: before})
 
     def return_lights(self, vs, now):
         """Robot heading home for a while (its room reading goes stale off-cleaning): light every room on this
@@ -1980,6 +1994,8 @@ class Pilot:
         elif ph == "running":
             if incl == "on":
                 D["device_task_acknowledged"] = True
+            if (incl == "on" or vs == "cleaning") and D.get("dispatched"):
+                D.setdefault("applied", {}).update(D.pop("dispatched"))
             if vs in ("error", "idle", "paused"):   # stuck, or a grown-up stopped it: once it's home, the run is over
                 if not D.get("trouble"):
                     D["trouble"] = vs
@@ -1999,6 +2015,7 @@ class Pilot:
                     if t != D.get("fan") and (v.get("attributes") or {}).get("fan_speed") != t:
                         self.call("vacuum.set_fan_speed", {"entity_id": VAC, "fan_speed": t})
                         D["fan"] = t
+                        D.setdefault("applied", {})["fan"] = t
                         self.log("fan", fan=t)
             left = self.leftover(vs, incl, now)
             done = D.get("saw_clean") and vs == "docked" and (incl != "on" or left)
