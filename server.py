@@ -233,8 +233,10 @@ INSPECTION_SEEN_FILE = DATA / "inspection_seen_displays.json"  # read-only copie
 PAPER_SCAN_FILE = DATA / "paper_scans.json"   # short-lived kid claim for the next Brother-to-Drive scan
 PEER_PIN_FILE = DATA / "peer_pin_resets.json"
 HUB_PLACEMENT_FILE = DATA / "hub_placement.json"
+FRAUD_FILE = DATA / "fraud_cases.json"
 PEER_PIN_CFG = HOUSE.get("peer_pin_reset") or {}
 PEER_LOCK = threading.Lock()
+FRAUD_LOCK = threading.Lock()
 INSPECTION_SEEN_LOCK = threading.Lock()
 HUB_CHILD_LOCK = threading.Lock()
 SERVER_STARTED_AT = time.time()
@@ -287,6 +289,11 @@ def load_private_json(path, default):
 
 PEER_PIN_RESETS = load_private_json(PEER_PIN_FILE, {})
 HUB_PLACEMENT = load_private_json(HUB_PLACEMENT_FILE, {"trusted": False, "pending": bool(PEER_PIN_CFG)})
+FRAUD_STATE = load_private_json(FRAUD_FILE, {"cases": [], "offenses": {}})
+if not isinstance(FRAUD_STATE.get("cases"), list):
+    FRAUD_STATE["cases"] = []
+if not isinstance(FRAUD_STATE.get("offenses"), dict):
+    FRAUD_STATE["offenses"] = {}
 
 
 def save_private_json(path, value):
@@ -988,6 +995,10 @@ def compute_awards(c, reports, evs, earned, typical):
     for r in reports.values():
         if r["chore"] == "toy_swap" and r["status"] == "inspected" and r["kid"] in aw:
             add(r["kid"], "swap:first", "1f381", "Toy swap!", "Old toy out, present in", r.get("inspected_ts") or r["ts"])
+    for e in evs:
+        if e.get("type") == "fraud_medal" and e.get("kid") in aw:
+            add(e["kid"], "purple-heart:" + str(e.get("case") or e["id"]), "1f49c",
+                "U.S. Purple Heart medal", "Your account was protected", e["ts"])
     seen = {}
     for e in evs:
         if e["type"] == "awards_seen":
@@ -3871,6 +3882,144 @@ def phone_notice_data(who, data, tok, durable=False):
     return None
 
 
+def save_fraud_state():
+    save_private_json(FRAUD_FILE, FRAUD_STATE)
+
+
+def kid_marked_home(profile, tok=None):
+    """True/False only for an explicit live home switch; unknown fails quiet."""
+    entity = (profile or {}).get("home_entity")
+    if not entity:
+        return None
+    state = str((ha_get(entity, ha_token() if tok is None else tok) or {}).get("state") or "").lower()
+    if state in ("on", "home", "true"):
+        return True
+    if state in ("off", "not_home", "false"):
+        return False
+    return None
+
+
+def fraud_location(ip):
+    display = display_for_ip(ip)
+    if not display:
+        return "an unknown tablet"
+    label = str(display.get("id") or display.get("room") or "tablet").replace("_", " ").title()
+    suffix = " Hub" if display.get("kind") == "hub" and not label.endswith(" Hub") else ""
+    return label + suffix
+
+
+def open_fraud_case(victim, kind, ip, attempts=None):
+    """Record one attended security question without blocking a legitimate child."""
+    now = time.time()
+    with FRAUD_LOCK:
+        current = next((case for case in reversed(FRAUD_STATE["cases"])
+                        if case.get("status") == "pending" and case.get("victim") == victim
+                        and case.get("kind") == kind and case.get("ip") == ip
+                        and now - float(case.get("created_at") or 0) < 15 * 60), None)
+        if current:
+            if attempts and int(attempts) > int(current.get("attempts") or 0):
+                current["attempts"] = int(attempts)
+                save_fraud_state()
+            return current
+        case = {"id": uuid.uuid4().hex[:12], "victim": str(victim), "kind": str(kind),
+                "ip": str(ip), "location": fraud_location(ip), "created_at": now,
+                "status": "pending"}
+        if attempts:
+            case["attempts"] = int(attempts)
+        FRAUD_STATE["cases"].append(case)
+        FRAUD_STATE["cases"] = FRAUD_STATE["cases"][-200:]
+        save_fraud_state()
+    ilog({"src": "security", "action": "fraud_review_open", "case": case["id"],
+          "victim": victim, "kind": kind, "location": case["location"], "attempts": attempts})
+    threading.Thread(target=notify_fraud_case, args=(dict(case),), daemon=True).start()
+    return case
+
+
+def notify_fraud_case(case):
+    try:
+        tok = ha_token()
+    except OSError:
+        return
+    people = {kid["id"]: kid.get("name") or kid["id"].title() for kid in cfg().get("kids") or []}
+    victim = case.get("victim")
+    victim_name = people.get(victim, str(victim).title())
+    location = case.get("location") or "an unknown tablet"
+    if case.get("kind") == "away_profile":
+        title = victim_name + " Fraud"
+        message = victim_name + " was marked away, but their profile opened at " + location + ". Who did it?"
+    else:
+        title = victim_name + " PIN fraud?"
+        message = "%d wrong PIN attempts for %s happened at %s. Who did it?" % (
+            int(case.get("attempts") or 5), victim_name, location)
+    actions = [{"action": "CHORE_FRAUD_CLEAR_" + case["id"], "title": "Not Fraud"}]
+    actions += [{"action": "CHORE_FRAUD_PUNISH_" + case["id"] + ":" + kid,
+                 "title": "Punish " + name}
+                for kid, name in people.items() if kid != victim]
+    accepted = []
+    for svc in ADULT_NOTIFY.get(LEAD_ADULT, []):
+        data = phone_notice_data(LEAD_ADULT, {"tag": "chore-fraud-" + case["id"], "group": "chore-security",
+                                             "priority": "high", "ttl": 0, "actions": actions,
+                                             "clickAction": "/lovelace/chores"}, tok, durable=True)
+        if data is not None and ha_call(svc, {"title": title, "message": message, "data": data}, tok):
+            accepted.append(svc)
+    ilog({"src": "security", "action": "fraud_review_notified" if accepted else "fraud_review_notify_failed",
+          "case": case["id"], "to": accepted})
+
+
+def clear_fraud_notification(case_id):
+    tok = ha_token()
+    for svc in ADULT_NOTIFY.get(LEAD_ADULT, []) + ADULT_BUZZ_NOTIFY.get(LEAD_ADULT, []):
+        ha_call(svc, {"message": "clear_notification", "data": {"tag": "chore-fraud-" + str(case_id)}}, tok)
+
+
+def resolve_fraud_case(case_id, accused=None):
+    """Apply exactly one adult answer. Confirmed offenses double per accused child."""
+    with FRAUD_LOCK:
+        case = next((item for item in FRAUD_STATE["cases"] if item.get("id") == case_id), None)
+        if not case or case.get("status") != "pending":
+            return None
+        kids = {kid["id"] for kid in cfg().get("kids") or []}
+        if accused is not None and (accused not in kids or accused == case.get("victim")):
+            return None
+        now = time.time()
+        if accused is None:
+            case.update(status="not_fraud", resolved_at=now, resolved_by=LEAD_ADULT)
+        else:
+            prior_events = [event for event in read_events()
+                            if event.get("fraud_accused") == accused and event.get("fraud_offense")]
+            prior = max([int(FRAUD_STATE["offenses"].get(accused) or 0)]
+                        + [int(event["fraud_offense"]) for event in prior_events])
+            offense = prior + 1
+            penalty = 2 ** (offense - 1)
+            append({"type": "adjust", "kid": accused, "points": -penalty,
+                    "reason": "Confirmed profile fraud (offense %d)" % offense, "by": LEAD_ADULT,
+                    "fraud_case": case_id, "fraud_accused": accused, "fraud_offense": offense})
+            append({"type": "fraud_medal", "kid": case["victim"], "case": case_id,
+                    "by": LEAD_ADULT, "accused": accused})
+            FRAUD_STATE["offenses"][accused] = offense
+            case.update(status="punished", resolved_at=now, resolved_by=LEAD_ADULT,
+                        accused=accused, offense=offense, penalty=penalty)
+        save_fraud_state()
+    clear_fraud_notification(case_id)
+    ilog({"src": "security", "action": case["status"], "case": case_id,
+          "victim": case.get("victim"), "accused": accused,
+          "offense": case.get("offense"), "penalty": case.get("penalty")})
+    after_change()
+    return dict(case)
+
+
+def handle_fraud_action(action):
+    if action.startswith("CHORE_FRAUD_CLEAR_"):
+        return resolve_fraud_case(action[len("CHORE_FRAUD_CLEAR_"):]) is not None
+    if action.startswith("CHORE_FRAUD_PUNISH_"):
+        payload = action[len("CHORE_FRAUD_PUNISH_"):]
+        if ":" not in payload:
+            return False
+        case_id, accused = payload.split(":", 1)
+        return resolve_fraud_case(case_id, accused) is not None
+    return False
+
+
 def notify_hub_placement_review():
     if not HUB_PLACEMENT.get("pending") or not HUB_PLACEMENT.get("nonce"):
         return
@@ -4195,6 +4344,10 @@ def watch_ha_events():
                             continue
                         act = data_.get("action", "")
                         ilog({"src": "watch", "action": "raw_event", "act": act, "device": data_.get("device_id") or data_.get("webhook_id")})
+                        if act.startswith("CHORE_FRAUD_"):
+                            handled_ = handle_fraud_action(act)
+                            ilog({"src": "watch", "action": "fraud_answer", "act": act,
+                                  "handled": handled_})
                         if act.startswith("CHORE_TV"):
                             kind, tv = act.split("_", 2)[1], act.split("_", 2)[2]
                             a_ = {"TVPLUS": "plus", "TVFIVE": "five", "TVLOCK": "lock"}.get(kind)
@@ -5168,6 +5321,8 @@ class H(BaseHTTPRequestHandler):
             if not kid_:
                 return self.send(404, {"error": "unknown kid"})
             if not kid_.get("pin_hash"):
+                if kid_marked_home(kid_) is False:
+                    open_fraud_case(kid_["id"], "away_profile", display_ip_)
                 evidence_ = record_kid_display_presence(c, kid_["id"], display_ip_, verified=False)
                 session_ = issue_kid_session(kid_["id"], display_ip_)
                 if evidence_:
@@ -5180,6 +5335,12 @@ class H(BaseHTTPRequestHandler):
                 return self.send(429, {"error": "Too many tries. Wait one minute."})
             if not verify_kid_pin(kid_, b.get("pin")):
                 GUARD["kid_pin_failures"][ip_] = attempts_ + [now_]
+                fraud_key_ = ip_ + ":" + kid_["id"]
+                fraud_attempts_ = [stamp_ for stamp_ in GUARD.setdefault("kid_pin_fraud_attempts", {}).get(fraud_key_, [])
+                                   if now_ - stamp_ < 60] + [now_]
+                GUARD["kid_pin_fraud_attempts"][fraud_key_] = fraud_attempts_
+                if len(fraud_attempts_) >= 5:
+                    open_fraud_case(kid_["id"], "pin_attempts", ip_, len(fraud_attempts_))
                 ilog({"src": "kid_pin", "kid": kid_["id"], "ip": ip_, "ok": False})
                 return self.send(403, {"error": "That PIN did not match."})
             GUARD["kid_pin_failures"].pop(ip_, None)

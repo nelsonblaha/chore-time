@@ -3476,6 +3476,82 @@ class TwoHouseholds(Case):
             self.app.set("input_boolean.casey_home", state)
             self.assertEqual(self.s.where_of(zoe, "t"), house)
 
+
+class FraudProtectionTests(unittest.TestCase):
+    def setUp(self):
+        config = base_config()
+        next(kid for kid in config["kids"] if kid["id"] == "zoe")["home_entity"] = "input_boolean.zoe_home"
+        self.app = App(config)
+        self.addCleanup(self.app.close)
+        self.real_notify_fraud_case = self.app.s.notify_fraud_case
+        self.app.s.notify_fraud_case = lambda case: None
+        self.app.s.HUBS["great_room"] = {"ip": "127.0.0.1", "room": "great_room", "household": "dad"}
+
+    def test_away_child_profile_open_creates_one_attended_case_with_location(self):
+        self.app.set("input_boolean.zoe_home", "off")
+
+        self.assertEqual(self.app.post("/api/kid_unlock", {"kid": "zoe"})[0], 200)
+        self.assertEqual(self.app.post("/api/kid_unlock", {"kid": "zoe"})[0], 200)
+
+        cases = self.app.s.FRAUD_STATE["cases"]
+        self.assertEqual(len(cases), 1)
+        self.assertEqual((cases[0]["victim"], cases[0]["kind"], cases[0]["location"], cases[0]["status"]),
+                         ("zoe", "away_profile", "Great Room Hub", "pending"))
+
+    def test_home_or_unknown_presence_does_not_accuse_a_child(self):
+        self.app.set("input_boolean.zoe_home", "on")
+        self.assertEqual(self.app.post("/api/kid_unlock", {"kid": "zoe"})[0], 200)
+        self.app.set("input_boolean.zoe_home", "unavailable")
+        self.assertEqual(self.app.post("/api/kid_unlock", {"kid": "zoe"})[0], 200)
+        self.assertEqual(self.app.s.FRAUD_STATE["cases"], [])
+
+    def test_five_wrong_attempts_open_one_pin_case(self):
+        config = json.loads((self.app.dir / "chores.json").read_text())
+        next(kid for kid in config["kids"] if kid["id"] == "ava")["pin_hash"] = self.app.s.make_kid_pin_hash("2468")
+        (self.app.dir / "chores.json").write_text(json.dumps(config))
+
+        for _ in range(5):
+            self.assertEqual(self.app.post("/api/kid_unlock", {"kid": "ava", "pin": "1111"})[0], 403)
+        self.assertEqual(self.app.post("/api/kid_unlock", {"kid": "ava", "pin": "1111"})[0], 429)
+
+        cases = self.app.s.FRAUD_STATE["cases"]
+        self.assertEqual(len(cases), 1)
+        self.assertEqual((cases[0]["victim"], cases[0]["kind"], cases[0]["attempts"]),
+                         ("ava", "pin_attempts", 5))
+
+    def test_notification_has_not_fraud_and_every_other_kid_as_actions(self):
+        s = self.app.s
+        s.LEAD_ADULT = "jordan"
+        s.ADULT_NOTIFY = {"jordan": ["notify.phone"]}
+        s.ADULT_BUZZ_NOTIFY = {"jordan": []}
+        s.adult_buzz_allowed = lambda who, tok: True
+        self.real_notify_fraud_case({"id": "case123", "victim": "zoe", "kind": "away_profile",
+                                     "location": "Great Room Hub", "status": "pending"})
+
+        service, notice = self.app.calls[-1]
+        self.assertEqual(service, "notify.phone")
+        self.assertEqual(notice["title"], "Zoe Fraud")
+        self.assertIn("Great Room Hub", notice["message"])
+        self.assertEqual([action["title"] for action in notice["data"]["actions"]],
+                         ["Not Fraud", "Punish Ava", "Punish Max"])
+
+    def test_confirmed_offenses_double_penalties_allow_negative_balance_and_award_medals(self):
+        s = self.app.s
+        first = s.open_fraud_case("zoe", "away_profile", "127.0.0.1")
+        self.assertTrue(s.handle_fraud_action("CHORE_FRAUD_PUNISH_" + first["id"] + ":max"))
+        second = s.open_fraud_case("zoe", "away_profile", "127.0.0.1")
+        self.assertTrue(s.handle_fraud_action("CHORE_FRAUD_PUNISH_" + second["id"] + ":max"))
+
+        state = self.app.state()
+        self.assertEqual(state["balance"]["max"], -3)
+        medals = [award for award in state["awards"]["zoe"] if award["id"].startswith("purple-heart:")]
+        self.assertEqual(len(medals), 2)
+        self.assertEqual([case["penalty"] for case in s.FRAUD_STATE["cases"]], [1, 2])
+
+        cleared = s.open_fraud_case("zoe", "away_profile", "127.0.0.1")
+        self.assertTrue(s.handle_fraud_action("CHORE_FRAUD_CLEAR_" + cleared["id"]))
+        self.assertEqual(self.app.state()["balance"]["max"], -3)
+
 # ---------------------------------------------------------------- pages
 class Pages(unittest.TestCase):
     def test_no_unwrapped_string_plus_or(self):
