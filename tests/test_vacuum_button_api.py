@@ -88,11 +88,19 @@ class VacuumButtonApiTest(unittest.TestCase):
         self.assertEqual(self.app.s.derive()["tidy_spaces"]["right"]["state"], "tidy")
         events = self.app.s.read_events()
         del body["map_room"]
-        for gesture in ("map_vacant_off", "map_now_on", "map_now_off"):
-            self.assertEqual(self.post(dict(body, gesture=gesture, request_id=gesture), self.token)[0], 200)
+        self.assertEqual(self.post(dict(body, gesture="map_vacant_off", request_id="map_vacant_off"),
+                                   self.token)[0], 200)
         self.assertEqual(self.app.s.read_events(), events)
+        self.assertEqual(self.post(dict(body, gesture="map_now_on", request_id="map_now_on"),
+                                   self.token)[0], 200)
+        now_events = self.app.s.read_events()
+        self.assertEqual(now_events[-1]["spaces"], ["left", "right"])
+        self.assertEqual(len(now_events), len(events) + 1)
+        self.assertEqual(self.post(dict(body, gesture="map_now_off", request_id="map_now_off"),
+                                   self.token)[0], 200)
+        self.assertEqual(self.app.s.read_events(), now_events)
 
-    def test_physical_selection_confirms_its_segments_once_and_promotion_does_not_reconfirm(self):
+    def test_each_accepted_physical_selection_confirms_its_segments_once(self):
         fixture = self.room_planner("upstairs")
         body = {"floor": "upstairs", "gesture": "double", "rooms": ["Bath", "Hall"], "request_id": "button"}
         for _ in range(2):
@@ -104,12 +112,19 @@ class VacuumButtonApiTest(unittest.TestCase):
                          {"left", "right", "hall"})
         self.assertEqual(len(self.app.s.read_events()), 1)
         self.app.s.append({"type": "reopen", "chore": "kitchen", "by": "jordan"})
+        fixture.now[0] += 1
         events = self.app.s.read_events()
-        self.assertEqual(self.post(dict(body, request_id="second-press"), self.token)[0], 200)
+        code, result = self.post(dict(body, request_id="second-press"), self.token)
+        self.assertEqual((code, result["action"]), (200, "clean_now_queued"))
+        promoted = self.app.s.read_events()
+        self.assertEqual(len(promoted), len(events) + 1)
+        self.assertEqual(promoted[-1]["spaces"], ["left", "right", "hall"])
+        rows = self.app.s.derive()["tidy_spaces"]
+        self.assertEqual({k for k, row in rows.items() if row["tidiness"] == "vacuum_ready"},
+                         {"left", "right", "hall"})
         self.assertEqual(self.post(body, self.token)[0], 200)
         fixture.tick()
-        self.assertEqual(self.app.s.read_events(), events)
-        self.assertEqual(self.app.s.derive()["tidy_spaces"]["left"]["state"], "untidy")
+        self.assertEqual(self.app.s.read_events(), promoted)
 
     def test_vacuum_ready_never_demotes_a_current_adult_inspection(self):
         self.room_planner("upstairs")

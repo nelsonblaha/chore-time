@@ -4720,7 +4720,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(503, {"ok": False, "rooms": [], "why": "vacuum planner is starting"})
             with planner.lock:
                 result = planner.button_request(b)
-                if result.get("ok") and result.get("action") in ("map_vacant_on", "queued_when_vacant"):
+                if result.get("ok") and result.get("action") in (
+                        "map_vacant_on", "queued_when_vacant", "map_now_on", "clean_now_queued"):
                     request_id = str(b["request_id"]).strip()[:160]
                     receipt = planner.D["manual_seen"][request_id]
                     rooms = (set(receipt["map_rooms"]) if "map_rooms" in receipt
