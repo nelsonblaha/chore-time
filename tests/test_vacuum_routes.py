@@ -106,6 +106,11 @@ class Routes(unittest.TestCase):
     def S(self, e, st, ago=0, **attrs):
         self.H[e] = {"state": st, "attributes": attrs, "last_changed": iso(self.now[0] - ago)}
 
+    def route_evidence(self, room, source="position", robot="paused", confidence=1.0, age=0, ttl=60):
+        self.S("sensor.dn_room_live", room, source=source, robot=robot, confidence=confidence,
+               observed_at=self.now[0] - age if source != "unknown" else None,
+               expires_at=self.now[0] + ttl if source != "unknown" else None)
+
     def occ(self, who, doors=None):
         rooms = {r: {"state": who.get(r, "clear"), "people": ["X"] if who.get(r) else [],
                      "since": self.now[0] - (120 if who.get(r) else 3600)} for r in TRACKED}
@@ -341,6 +346,87 @@ class Routes(unittest.TestCase):
         self.S("vacuum.dn", "paused")
         self.assertNotIn("vacuum.send_command", [svc for svc, _ in self.tick()])
         self.assertEqual(self.p.D["phase"], "paused")
+
+    def test_a_stopped_only_route_location_gets_one_resume_not_an_endless_loop_even_after_restart(self):
+        """Replay Dec 1: moving=unknown, paused=position; the old loop resumed eighteen times."""
+        self.va.ROUTE_EVIDENCE_SENSOR = "sensor.dn_room_live"
+        self.va.ROUTE_RESUME_LIMIT = 1
+        self.va.ROUTE_STABLE_S = 60
+        requests = json.dumps({"Kitchen": self.now[0] - 300, "Family": self.now[0] - 200})
+        self.S("input_text.dn_requests", requests)
+        self.p.D.update(phase="running", run_kind="request", gi=0, paused_at=0, run_started=self.now[0] - 60,
+                        group_started=self.now[0] - 60, groups=[{"mode": "smart_mode", "rooms": ["Kitchen"]}],
+                        pauses=[], saved={}, route_resume_failures=0, route_resume_failure_reason=None)
+        self.S("vacuum.dn", "cleaning")
+        self.S("binary_sensor.dn_cleaning", "on")
+        self.S("sensor.dn_room", "unknown")
+        self.route_evidence("unknown", source="unknown", robot="cleaning", confidence=None)
+        self.assertIn("vacuum.pause", [svc for svc, _ in self.tick(2)])
+        self.assertEqual(self.p.D["phase"], "paused")
+
+        # The robot's position appears only after it stops.  It may earn one cautious resume.
+        self.S("vacuum.dn", "paused")
+        self.S("sensor.dn_room", "Back Hall")
+        self.route_evidence("Dining", robot="paused")
+        first = self.tick(self.va.RESUME_QUIET_S + 1)
+        self.assertIn("vacuum.send_command", [svc for svc, _ in first])
+        self.assertEqual(self.p.D["phase"], "resuming")
+
+        # Motion loses both room sources again: pause, remember the failed attempt durably.
+        self.S("vacuum.dn", "cleaning")
+        self.S("sensor.dn_room", "unknown")
+        self.route_evidence("unknown", source="unknown", robot="cleaning", confidence=None)
+        self.assertIn("vacuum.pause", [svc for svc, _ in self.tick(2)])
+        self.assertEqual(self.p.D["route_resume_failures"], 1)
+        saved = json.loads(self.p.path.read_text())
+        self.assertEqual(saved["route_resume_failure_reason"], "request_route_unknown")
+
+        # A process restart reloads the same cap.  Stopped-only evidence cannot trigger another resume.
+        restarted = self.va.Pilot.__new__(self.va.Pilot)
+        restarted.g, restarted.path, restarted.tok = self.p.g, self.p.path, self.p.tok
+        restarted.last_pub, restarted.last_pause_pub, restarted.lock = None, None, threading.RLock()
+        restarted.D = saved
+        self.p = restarted
+        self.S("vacuum.dn", "paused")
+        self.S("sensor.dn_room", "Back Hall")
+        self.route_evidence("Dining", robot="paused")
+        held = self.tick(self.va.RESUME_QUIET_S + 1)
+        self.assertNotIn("vacuum.send_command", [svc for svc, _ in held])
+        self.assertEqual(self.p.D["phase"], "paused")
+        self.assertIn("not repeating the resume loop", self.posts[-1][2]["why"])
+        self.assertEqual(self.H["input_text.dn_requests"]["state"], requests)
+
+    def test_fresh_quality_scored_moving_route_evidence_keeps_normal_resume(self):
+        self.va.ROUTE_EVIDENCE_SENSOR = "sensor.dn_room_live"
+        self.p.D.update(phase="running", run_kind="request", gi=0, paused_at=0, run_started=self.now[0] - 60,
+                        group_started=self.now[0] - 60, groups=[{"mode": "smart_mode", "rooms": ["Kitchen"]}],
+                        pauses=[], saved={}, route_resume_failures=0, route_resume_failure_reason=None)
+        self.S("vacuum.dn", "cleaning")
+        self.S("binary_sensor.dn_cleaning", "on")
+        self.S("sensor.dn_room", "unknown")
+        self.route_evidence("Dining", source="fused", robot="cleaning", confidence=0.54)
+        self.assertNotIn("vacuum.pause", [svc for svc, _ in self.tick(2)])
+        self.assertEqual(self.p.D["phase"], "running")
+
+        # The same named room is not trusted if its quality or freshness contract fails.
+        self.route_evidence("Dining", source="fused", robot="cleaning", confidence=0.2)
+        self.assertIn("vacuum.pause", [svc for svc, _ in self.tick(2)])
+        self.assertEqual(self.p.D["phase"], "paused")
+
+    def test_a_native_robot_fault_blocks_both_resume_and_timeout_docking(self):
+        self.va.ROUTE_EVIDENCE_SENSOR = "sensor.dn_room_live"
+        self.p.D.update(phase="paused", run_kind="request", gi=0, paused_at=self.now[0] - 700,
+                        groups=[{"mode": "smart_mode", "rooms": ["Kitchen"]}], pauses=[], saved={},
+                        route_resume_failures=0, route_resume_failure_reason=None)
+        self.S("vacuum.dn", "paused")
+        self.S("sensor.dn_room", "Back Hall")
+        self.S("sensor.dn_error", "main_brush_jammed")
+        self.route_evidence("Dining", robot="paused")
+        calls = self.tick(2)
+        self.assertNotIn("vacuum.send_command", [svc for svc, _ in calls])
+        self.assertNotIn("vacuum.return_to_base", [svc for svc, _ in calls])
+        self.assertEqual(self.p.D["phase"], "paused")
+        self.assertIn("main_brush_jammed", self.posts[-1][2]["why"])
 
     def test_a_tidiness_probe_saved_before_untidy_rooms_blocked_is_not_resumed_into_one(self):
         self.untidy("den")                                    # a dead end: only the target's own untidiness counts

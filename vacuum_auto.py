@@ -31,6 +31,7 @@ More robots: each gets its own copy (server loads this module once per house.jso
   tvs             which TVs count as someone here ([] = none on this floor)
 """
 import json
+import math
 import threading
 import time
 import urllib.parse
@@ -41,6 +42,10 @@ import schedule
 
 # Filled from house.json "vacuum" by configure(); see example-config/house.json.
 VAC = ROOM_SENSOR = STATUS = BATTERY = ERROR = IN_CLEAN = MODE_SEL = ENABLE = ACTIVE = UPSTAIRS = CLEAN_SCRIPT = None
+ROUTE_EVIDENCE_SENSOR = None
+ROUTE_EVIDENCE_MIN_CONFIDENCE = 0.5
+ROUTE_RESUME_LIMIT = 1
+ROUTE_STABLE_S = 60
 REQUESTS = None
 MAP_FLAG = 0
 MAP_SELECT = MAP_NAME = None
@@ -98,6 +103,17 @@ def configure(v):
     global VAC, ROOM_SENSOR, STATUS, BATTERY, ERROR, IN_CLEAN, MODE_SEL, ENABLE, ACTIVE, UPSTAIRS, CLEAN_SCRIPT, MAP_FLAG
     global SEG_CHORE, TRANSIT, DOCK_SEGMENT, MOP, SENSORS
     VAC, ROOM_SENSOR, STATUS = v["vacuum"], v["room_sensor"], v.get("status")
+    global ROUTE_EVIDENCE_SENSOR, ROUTE_EVIDENCE_MIN_CONFIDENCE, ROUTE_RESUME_LIMIT, ROUTE_STABLE_S
+    ROUTE_EVIDENCE_SENSOR = v.get("route_evidence_sensor")
+    try:
+        ROUTE_EVIDENCE_MIN_CONFIDENCE = max(0.0, min(1.0, float(v.get("route_evidence_min_confidence", 0.5))))
+    except (TypeError, ValueError):
+        ROUTE_EVIDENCE_MIN_CONFIDENCE = 0.5
+    try:
+        ROUTE_RESUME_LIMIT = max(1, min(5, int(v.get("route_resume_limit", 1))))
+        ROUTE_STABLE_S = max(20, min(300, int(v.get("route_stable_s", 60))))
+    except (TypeError, ValueError):
+        ROUTE_RESUME_LIMIT, ROUTE_STABLE_S = 1, 60
     BATTERY, ERROR, IN_CLEAN, MODE_SEL = v.get("battery"), v.get("error"), v["cleaning"], v["mode_select"]
     ENABLE, ACTIVE = v["enable"], v["active"]
     UPSTAIRS = v.get("nobody_upstairs")      # "people on the other floor" sensor (off = nobody there 30 min)
@@ -666,6 +682,28 @@ class Pilot:
         return risk if risk and risk.get("reason_code") in {
             "approach_motion", "approach_sensor_unavailable", "entry_door", "approach_room"} else None
 
+    def route_evidence(self, now):
+        """Fresh, quality-scored robot-room evidence, when this floor has a richer locator.
+
+        The legacy enum room sensor is still the compatibility input.  The richer sensor says how it obtained a
+        room and whether the robot was moving or stopped when it did.  A room seen only after our pause may clear
+        the route for one resume attempt, but it is not proof that the locator will survive motion again.
+        """
+        if not ROUTE_EVIDENCE_SENSOR:
+            return None
+        raw = self.get(ROUTE_EVIDENCE_SENSOR)
+        attrs = raw.get("attributes") or {}
+        room, source, robot = raw.get("state"), attrs.get("source"), attrs.get("robot")
+        confidence, observed, expires = attrs.get("confidence"), attrs.get("observed_at"), attrs.get("expires_at")
+        numeric = lambda value: type(value) in (int, float) and math.isfinite(value)
+        fresh = numeric(observed) and numeric(expires) and observed <= now + 5 and now < expires <= now + 300
+        quality = numeric(confidence) and confidence >= ROUTE_EVIDENCE_MIN_CONFIDENCE
+        valid = room in SEGMENTS and source in ("map", "position", "fused") and fresh and quality
+        return {"room": room, "source": source, "robot": robot, "confidence": confidence,
+                "observed_at": observed, "expires_at": expires, "valid": valid,
+                "moving": bool(valid and robot in ("cleaning", "returning")),
+                "stopped": bool(valid and robot in ("paused", "idle"))}
+
     def requested_run_risk(self, now):
         """Current target/route intrusion for a room-cleared explicit request run."""
         entry = self.request_entry_risk(now)
@@ -675,11 +713,15 @@ class Pilot:
         i = min(int(self.D.get("gi") or 0), max(0, len(groups) - 1))
         rooms = (groups[i] if groups else {}).get("rooms") or []
         current = self.get(ROOM_SENSOR).get("state")
+        evidence = self.route_evidence(now)
+        if evidence and evidence["valid"]:
+            current = evidence["room"]
         if current in SEGMENTS and current not in rooms:
             route_only = [current]               # live route must be clear; its own neighbours do not widen the target
         elif self.get(VAC).get("state") in ("cleaning", "paused") and current not in SEGMENTS:
             return {"reason_code": "request_route_unknown", "reason": "robot route room is unknown",
-                    "sensor": ROOM_SENSOR, "observed_at": now}
+                    "sensor": ROUTE_EVIDENCE_SENSOR or ROOM_SENSOR, "observed_at": now,
+                    "route_evidence": evidence}
         else:
             route_only = []
         clearance = self.request_clearance(rooms, now, route_only=route_only)
@@ -698,6 +740,32 @@ class Pilot:
                 now - previous["last_seen"] < RESUME_QUIET_S else {}
         self.D["presence_pause"] = risk
         return risk
+
+    def robot_fault(self):
+        """A present native fault is never something a resume or park command may work around."""
+        state = self.get(ERROR).get("state") if ERROR else None
+        return state if state not in (None, "none", "unknown", "unavailable") else None
+
+    def note_route_resume_stability(self, now, vs, pause_signal):
+        """Forget a prior route-locator flap only after fresh evidence survives real motion for a while."""
+        if not ROUTE_EVIDENCE_SENSOR or self.D.get("run_kind") != "request" \
+                or vs != "cleaning" or pause_signal:
+            self.D.pop("route_stable_since", None)
+            return
+        evidence = self.route_evidence(now)
+        if not evidence or not evidence["moving"]:
+            self.D.pop("route_stable_since", None)
+            return
+        since = self.D.setdefault("route_stable_since", now)
+        if now - since >= ROUTE_STABLE_S:
+            self.D.pop("route_resume_failures", None)
+            self.D.pop("route_resume_failure_reason", None)
+
+    def route_resume_blocked(self):
+        """True after the configured number of resumes immediately lost the moving route evidence again."""
+        return bool(ROUTE_EVIDENCE_SENSOR and ROUTE_RESUME_LIMIT >= 0
+                    and self.D.get("route_resume_failure_reason") == "request_route_unknown"
+                    and int(self.D.get("route_resume_failures") or 0) >= ROUTE_RESUME_LIMIT)
 
     def closed_segments(self):
         """Robot rooms behind entrances that are all positively closed, occupied or not."""
@@ -1966,7 +2034,8 @@ class Pilot:
         self.D.update(phase="running", groups=groups, gi=0, run_started=now, paused_at=0, pauses=[], trouble=None,
                       clean_first=0, clean_last=0, saw_clean=False, docked_since=0, docking_since=0,
                       resume_fallback=False, explore=explore, run_kind=run_kind, applied={}, dispatched=None,
-                      manual_active=request_id if run_kind == "manual" else None)
+                      manual_active=request_id if run_kind == "manual" else None,
+                      route_resume_failures=0, route_resume_failure_reason=None, route_stable_since=None)
         if run_kind == "request":
             # Admission may occur while the floor-level pause signal names a remote resident. Do not carry that
             # broader pre-start latch into the room-scoped run; the next tick rebuilds it from target/route evidence.
@@ -2279,6 +2348,7 @@ class Pilot:
                 access_hold = next(iter(holds.values()), None)
             if access_hold:
                 pause_signal = {"reason": access_hold}
+        self.note_route_resume_stability(now, vs, pause_signal)
         info = {}
         self.apply_holds(now)
         if ph == "idle":
@@ -2486,9 +2556,12 @@ class Pilot:
                 ((0, pause_signal["reason"]) if pause_signal else
                  self.quiet_for(exclude={D.get("cur")} - {None}, held=False))
             age = max(0, now - D["paused_at"])
+            fault = self.robot_fault()
             if vs in ("returning", "docked"):
                 D["phase"] = "docking"
                 self.log("sent_home_elsewhere", robot_in=D.get("cur"))
+            elif fault:
+                info["why"] = "paused: robot fault %s must be cleared before any resume or dock command" % fault
             elif min(q, age) < RESUME_QUIET_S and age >= PARK_DOCK_S:
                 self.call("vacuum.return_to_base", {"entity_id": VAC})
                 D["phase"] = "docking"
@@ -2504,6 +2577,9 @@ class Pilot:
                 self.call("vacuum.return_to_base", {"entity_id": VAC})     # its mission's map is no longer ours
                 D["phase"] = "docking"
                 self.log("resume_refused", map_selected=self.get(MAP_SELECT).get("state"))
+            elif vs == "paused" and min(q, age) >= RESUME_QUIET_S and age < PARK_DOCK_S \
+                    and self.route_resume_blocked():
+                info["why"] = "paused: route location appeared only while stopped; not repeating the resume loop"
             elif vs == "paused" and min(q, age) >= RESUME_QUIET_S:
                 self.resume_mission()
                 D.update(phase="resuming", resume_at=now)
@@ -2517,9 +2593,16 @@ class Pilot:
                       (RESUME_QUIET_S, "requested rooms and route clear")) if request_run else \
                 ((0, pause_signal["reason"]) if pause_signal else
                  self.quiet_for(exclude={D.get("cur")} - {None}, held=False))
+            fault = self.robot_fault()
             if vs in ("returning", "docked"):
                 D["phase"] = "docking"
+            elif fault:
+                D["phase"] = "paused"
+                info["why"] = "paused: robot fault %s must be cleared before any resume or dock command" % fault
             elif q < RESUME_QUIET_S:
+                if (pause_signal or {}).get("reason_code") == "request_route_unknown":
+                    D["route_resume_failures"] = int(D.get("route_resume_failures") or 0) + 1
+                    D["route_resume_failure_reason"] = "request_route_unknown"
                 if vs == "cleaning":
                     self.call("vacuum.pause", {"entity_id": VAC})
                 D.update(phase="paused", pause_sent=now, resume_fallback=False)
