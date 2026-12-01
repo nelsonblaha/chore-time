@@ -1158,6 +1158,9 @@ class Upstairs(unittest.TestCase):
         calls = self.tick(5) + self.tick(10) + self.tick(11)
         self.assertIn(("script.floor_dispatch", {"resume_only": True}), calls)
         self.assertNotIn("vacuum.send_command", [c[0] for c in calls])
+        retry = self.tick(31)
+        self.assertIn(("script.floor_dispatch", {"resume_only": True}), retry)
+        self.assertNotIn("vacuum.send_command", [c[0] for c in retry])
 
     def test_a_released_hold_goes_back_to_its_place_in_the_queue(self):
         self.S("input_boolean.up_autopilot", "off")
