@@ -42,6 +42,7 @@ MAP_SELECT = MAP_NAME = None
 FLOOR = "downstairs"
 BACKOFF = True
 PIN_MAP = False
+DISPATCH = None       # house.json dispatch_script: HA's one serial start/map/resume path for this robot, if it has one
 HELD_REQUESTS = {}    # house.json held_requests {request id: why}: a queued clean kept aside until someone decides
 PIN_SETTLE_S = 90     # no dispatch this soon after the robot was asked to load its map
 PIN_BACKOFF_S = (30 * 60, 2 * 3600, 8 * 3600, 24 * 3600)   # between map loads that did not take
@@ -123,8 +124,9 @@ def configure(v):
     # to find out how untidy it really is; if it gets stuck, that's the proof, and the kids rescue it (a rescue job)
     EXPLORE = v.get("explore") or {}
     PIN_MAP = bool(v.get("pin_map"))   # put the robot back on map_name whenever it sits docked on another map
-    global HELD_REQUESTS
+    global HELD_REQUESTS, DISPATCH
     HELD_REQUESTS = {str(k): str(why) for k, why in (v.get("held_requests") or {}).items()}
+    DISPATCH = v.get("dispatch_script")   # e.g. script.downstairs_vacuum_dispatch {pin_only|whole_floor|resume_only}
     BACKOFF = v.get("failed_start_backoff", True)   # false while someone is fixing the robot: retry every window
     FLOOR = v.get("floor") or OCC.get("floor") or "downstairs"   # for the status sentence
     UNTIDY_BLOCKS, SMART = bool(v.get("untidy_blocks")), v.get("smart_mode")
@@ -1649,7 +1651,10 @@ class Pilot:
                 self.log("launch_refused", mode="whole_floor", map_selected=self.get(MAP_SELECT).get("state"))
                 self.finish("nothing sent: the robot's map does not read %s" % MAP_NAME.strip(), now)
                 return
-            self.call("vacuum.start", {"entity_id": VAC})
+            if DISPATCH:
+                self.call(DISPATCH, {"whole_floor": True})
+            else:
+                self.call("vacuum.start", {"entity_id": VAC})
             self.D.update(group_started=now, saw_clean=False, device_task_acknowledged=False, fan=None, docked_since=0)
             self.log("launch", rooms=[], mode="whole_floor")
             return
@@ -2212,7 +2217,7 @@ class Pilot:
                 D["phase"] = "docking"
                 self.log("resume_refused", map_selected=self.get(MAP_SELECT).get("state"))
             elif vs == "paused" and min(q, age) >= RESUME_QUIET_S:
-                self.call("vacuum.send_command", {"entity_id": VAC, "command": "resume_segment_clean"})
+                self.resume_mission()
                 D.update(phase="resuming", resume_at=now)
                 self.log("resume")
             elif age >= PARK_DOCK_S:
@@ -2235,7 +2240,7 @@ class Pilot:
                 D["phase"] = "running"
             elif now - D.get("resume_at", now) > 30:
                 if vs == "paused" and not D.get("resume_fallback") and not self.map_conflict():
-                    self.call("vacuum.send_command", {"entity_id": VAC, "command": "resume_segment_clean"})
+                    self.resume_mission()
                     D.update(resume_fallback=True, resume_at=now)
                     self.log("resume_retry")
                 else:
@@ -2340,8 +2345,19 @@ class Pilot:
         if n and now - D.get("pinned_at", 0) < PIN_BACKOFF_S[min(n, len(PIN_BACKOFF_S)) - 1]:
             return
         D["pinned_at"], D["map_pins"] = now, n + 1
-        self.call("select.select_option", {"entity_id": MAP_SELECT, "option": MAP_NAME})
+        if DISPATCH:                          # one map writer: HA's dispatcher re-checks and loads it
+            self.call(DISPATCH, {"pin_only": True})
+        else:
+            self.call("select.select_option", {"entity_id": MAP_SELECT, "option": MAP_NAME})
         self.log("pin_map", was=m, to=MAP_NAME, attempt=n + 1)
+
+    def resume_mission(self):
+        """continue the robot's paused mission: through HA's dispatcher when this robot has one (it re-checks the map
+        and the paused state and never switches maps), else the robot's own resume command"""
+        if DISPATCH:
+            self.call(DISPATCH, {"resume_only": True})
+        else:
+            self.call("vacuum.send_command", {"entity_id": VAC, "command": "resume_segment_clean"})
 
     def map_verified(self):
         """the robot reports our map loaded right now (exact option written, compared without padding)"""

@@ -1129,6 +1129,36 @@ class Upstairs(unittest.TestCase):
         self.assertIn(("vacuum.return_to_base", {"entity_id": "vacuum.up"}), calls)
         self.assertEqual(self.p.D["phase"], "docking")
 
+    def test_with_a_dispatcher_the_map_pin_whole_floor_and_resume_all_go_through_it(self):
+        """one HA path per robot that re-checks map and activity itself: no raw map write, start or resume from here"""
+        self.va.DISPATCH = "script.floor_dispatch"
+        raw = {"select.select_option", "vacuum.start"}
+        self.docked_without_a_map()
+        calls = self.tick()
+        self.assertIn(("script.floor_dispatch", {"pin_only": True}), calls)
+        self.assertFalse([c for c in calls if c[0] in raw])
+        self.S("select.up_map", "Upstairs")
+        self.S("input_boolean.up_autopilot", "on")
+        self.tidy["study"] = {"state": "untidy"}
+        self.S("binary_sensor.study_hall_door", "off")
+        self.S("binary_sensor.study_bath_door", "off")
+        self.assertTrue(self.clean_now("long", [], "whole-dispatch")["ok"])
+        calls = self.tick(self.va.PIN_SETTLE_S)
+        self.assertIn(("script.floor_dispatch", {"whole_floor": True}), calls)
+        self.assertFalse([c for c in calls if c[0] in raw])
+
+    def test_with_a_dispatcher_a_paused_run_resumes_through_it(self):
+        self.va.DISPATCH = "script.floor_dispatch"
+        self.run_until_start()
+        self.S("vacuum.up", "cleaning")
+        self.occ({"hall": "occupied"})
+        self.tick()
+        self.S("vacuum.up", "paused")
+        self.occ({})
+        calls = self.tick(5) + self.tick(10) + self.tick(11)
+        self.assertIn(("script.floor_dispatch", {"resume_only": True}), calls)
+        self.assertNotIn("vacuum.send_command", [c[0] for c in calls])
+
     def test_a_released_hold_goes_back_to_its_place_in_the_queue(self):
         self.S("input_boolean.up_autopilot", "off")
         self.S("vacuum.up", "cleaning")                # busy: nothing launches while the queue is rearranged
