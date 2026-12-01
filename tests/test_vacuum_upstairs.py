@@ -3,6 +3,7 @@
     python3 -m unittest discover -s tests -v        (from the repo root)
 """
 import importlib.util
+import json
 import copy
 import shutil
 import sys
@@ -575,6 +576,7 @@ class Upstairs(unittest.TestCase):
         self.assertEqual(launch["rooms"], ["Bath"])                  # only the pressed room
 
     def test_explicit_request_runs_with_remote_people_after_target_and_passage_are_clear(self):
+        self.va.ROOM_LEVEL_REQUESTS = True                  # the opt-in room-level rule
         self.S("input_boolean.up_autopilot", "off")
         self.occ({"bedroom": "occupied", "study": "still"})       # multiple residents elsewhere on the floor
         first = self.button(rooms=["Bath"], request_id="remote-bath")
@@ -584,12 +586,41 @@ class Upstairs(unittest.TestCase):
         self.assertEqual(self.p.D["run_kind"], "request")
         self.assertTrue(self.p.D["groups"][0]["rooms"] == ["Bath"])
 
+    def test_by_default_a_clean_when_vacant_request_waits_for_the_whole_floor(self):
+        # The household's rule: no vacuuming on a floor someone is on unless commanded explicitly.
+        self.p.D["visits"].update({seg: self.now[0] - 60 for seg in UP["segments"]})   # nothing else due
+        self.S("input_text.up_requests", json.dumps({"Bath": self.now[0]}))
+        self.occ({"bedroom": "occupied"})                                    # someone elsewhere upstairs
+        self.assertIsNone(self.run_until_start()[0])
+        self.assertEqual(self.p.segment_status()["Bath"]["why"], "requested · goes next time the floor is empty 20 min")
+        self.assertIn("waiting for upstairs to be empty", self.posts[-1][2]["why"])
+        self.occ({})
+        launch, _ = self.run_until_start()
+        self.assertEqual(launch["rooms"], ["Bath"])
+        self.assertEqual(self.p.D["run_kind"], "auto")                       # an ordinary run: whole-floor rules
+
+    def test_by_default_a_request_run_pauses_and_docks_when_someone_comes_onto_the_floor(self):
+        self.p.D["visits"].update({seg: self.now[0] - 60 for seg in UP["segments"]})   # nothing else due
+        self.S("input_text.up_requests", json.dumps({"Bath": self.now[0]}))
+        self.assertIsNotNone(self.run_until_start()[0])
+        self.S("vacuum.up", "cleaning"); self.S("binary_sensor.up_cleaning", "on")
+        self.tick(10)
+        self.occ({"study": "occupied"})                                      # not the requested room or its route
+        self.assertIn("vacuum.pause", [svc for svc, _ in self.tick(10)])
+        self.assertEqual(self.p.D["phase"], "paused")
+
+    def test_clean_now_still_goes_with_people_on_the_floor(self):
+        self.occ({"bedroom": "occupied"})
+        self.clean_now(rooms=["Bath"])
+        self.assertIn("script.vacuum_clean_rooms", [svc for svc, _ in self.tick()])
+
     def test_scheduled_cleaning_still_requires_the_whole_floor_vacant(self):
         self.occ({"bedroom": "occupied"})
         self.assertIsNone(self.run_until_start()[0])
         self.assertNotEqual(self.p.D.get("run_kind"), "request")
 
     def test_occupied_adjacent_room_needs_every_healthy_opening_closed_for_twenty_minutes(self):
+        self.va.ROOM_LEVEL_REQUESTS = True                  # the opt-in room-level rule
         self.S("input_boolean.up_autopilot", "off")
         self.occ({"hall": "occupied"})
         self.button(rooms=["Bath"], request_id="isolated-bath")
@@ -700,6 +731,7 @@ class Upstairs(unittest.TestCase):
         self.assertIn("do not exactly match", self.p.request_clearance(["Bath"])["why"])
 
     def test_requested_run_ignores_remote_resident_but_pauses_and_resumes_for_local_intrusion(self):
+        self.va.ROOM_LEVEL_REQUESTS = True                  # the opt-in room-level rule
         self.S("input_boolean.up_autopilot", "off")
         self.occ({"bedroom": "occupied"})
         self.button(rooms=["Bath"], request_id="route-bath")
@@ -716,6 +748,7 @@ class Upstairs(unittest.TestCase):
         self.assertIn("vacuum.send_command", [svc for svc, _ in self.tick(2)])
 
     def test_requested_run_rechecks_room_clearance_before_its_next_segment(self):
+        self.va.ROOM_LEVEL_REQUESTS = True                  # the opt-in room-level rule
         self.va.OCC["request_clearance"]["Study"] = {"complete": True, "rooms": ["study"], "passages": []}
         self.p.D.update(phase="between", run_kind="request", groups=[
             {"mode": "smart_mode", "rooms": ["Bath"]}, {"mode": "smart_mode", "rooms": ["Study"]}],
@@ -728,6 +761,7 @@ class Upstairs(unittest.TestCase):
         self.assertEqual(self.p.D["gi"], 1)
 
     def test_requested_run_pauses_when_its_live_route_room_is_unknown(self):
+        self.va.ROOM_LEVEL_REQUESTS = True                  # the opt-in room-level rule
         self.S("input_boolean.up_autopilot", "off")
         self.occ({"bedroom": "occupied"})
         self.button(rooms=["Bath"], request_id="unknown-route")

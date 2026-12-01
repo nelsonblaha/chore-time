@@ -2611,6 +2611,7 @@ class Vacuum(unittest.TestCase):
         self.assertEqual(self.p.room_requests(), {})
 
     def test_downstairs_explicit_request_uses_validated_room_clearance_not_remote_floor_occupancy(self):
+        self.va.ROOM_LEVEL_REQUESTS = True                  # the opt-in room-level rule
         tracker = "sensor.downstairs_people"
         self.va.OCC = {"sensor": tracker, "floor": "downstairs", "request_clearance": {
             "Kitchen": {"complete": True, "rooms": ["kitchen"],

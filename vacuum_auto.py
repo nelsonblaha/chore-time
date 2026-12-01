@@ -19,6 +19,10 @@ More robots: each gets its own copy (server loads this module once per house.jso
   sleep_protection {segment: entity}: hold a room while the sleep guard is on or unavailable
   untidy_blocks   true: a vacuum-unsafe room waits until it is at least vacuum-ready, and the robot never crosses it
                   to reach another room; no tidiness-check probe goes into a vacuum-unsafe room
+  room_level_requests true: a Clean-when-vacant request may start while people are elsewhere on its floor, once its
+                  room, open neighbours and route have been clear 20 minutes. Default false: nothing vacuums a floor
+                  anyone is on unless commanded ("Clean now"); a request waits for the whole floor to be empty and, like
+                  any run, pauses and docks if someone comes onto the floor
   segments.<name>.access_through [segment, ...]: rooms that every route from the dock to this segment crosses;
                   if one is blocked, the segment behind it is blocked too.
   dock_segment    optional robot segment where the dock sits. Every route the robot could take from its dock in the
@@ -76,6 +80,7 @@ TV_IDS = None    # TVs that count as "someone here" (None = every TV; [] = none,
 SLEEP_PROTECTION = {}
 GUESTS = {}      # segment -> a "guest staying here" switch: skip that room while it's on
 UNTIDY_BLOCKS = False   # a vacuum-unsafe tidy_space is never entered until explicitly made vacuum-ready
+ROOM_LEVEL_REQUESTS = False   # True: a Clean-when-vacant request may start with people elsewhere on the floor
 FULL_POWER_VACANCY = None
 SMART = None     # "always" | "day": the robot's own automatic mode (it picks vacuum/mop per room); night keeps quiet tiers
 
@@ -171,6 +176,8 @@ def configure(v):
     global FULL_POWER_VACANCY
     FULL_POWER_VACANCY = v.get("full_power_vacancy")
     UNTIDY_BLOCKS, SMART = bool(v.get("untidy_blocks")), v.get("smart_mode")
+    global ROOM_LEVEL_REQUESTS
+    ROOM_LEVEL_REQUESTS = bool(v.get("room_level_requests"))
 
 
 # A PERSON coming onto this floor vs the robot tripping sensors: the robot sets off random sensors one at a time;
@@ -1509,6 +1516,8 @@ class Pilot:
                 d["blocked"] = True
             elif seg in incomplete:
                 d["eligible"], d["why"] = True, "unfinished from an interrupted run"
+            elif seg in requests and not ROOM_LEVEL_REQUESTS:
+                d["eligible"], d["why"] = True, "requested"
             elif seg in requests:
                 clearance = self.request_clearance([seg], now)
                 d["eligible"] = True
@@ -2410,7 +2419,7 @@ class Pilot:
                 reqs = self.room_requests()
                 remote_run = False
                 remote_wait = None
-                if rooms and (q is None or q < START_QUIET_S):
+                if rooms and (q is None or q < START_QUIET_S) and ROOM_LEVEL_REQUESTS:
                     requested = [seg for seg in rooms if seg in reqs]
                     entry_risk = self.request_entry_risk(now) if requested else None
                     clearances = [] if entry_risk else [
