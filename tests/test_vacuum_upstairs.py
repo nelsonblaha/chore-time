@@ -1015,6 +1015,41 @@ class Upstairs(unittest.TestCase):
         self.assertIn("Bath", removed["changed"])
         self.assertEqual(self.p.D["held_manual"][0]["rooms"], ["Hall"])
 
+    def test_a_whole_floor_start_waits_until_the_robot_reports_our_map(self):
+        """the robot's own start cleans whatever map it has loaded: no raw start until it reads ours"""
+        self.tidy["study"] = {"state": "untidy"}
+        self.S("binary_sensor.study_hall_door", "off")
+        self.S("binary_sensor.study_bath_door", "off")
+        self.S("select.up_map", "unknown")
+        self.assertTrue(self.clean_now("long", [], "whole-unknown-map")["ok"])
+        self.assertTrue(self.p.D["manual_queue"][0]["whole_floor"])
+        self.assertNotIn("vacuum.start", [svc for svc, _ in self.tick()])
+        self.assertIn("Upstairs map", self.posts[-1][2]["why"])
+        self.S("select.up_map", "Map 2")
+        self.assertNotIn("vacuum.start", [svc for svc, _ in self.tick()])
+        self.S("select.up_map", "Upstairs ")           # the robot's padded label is the same map
+        self.assertIn(("vacuum.start", {"entity_id": "vacuum.up"}), self.tick())
+
+    def test_a_whole_floor_launch_reads_the_map_back_itself(self):
+        self.S("select.up_map", "Map 2")
+        self.p.start([], self.now[0], run_kind="manual", request_id="direct-whole", whole_floor=True)
+        self.assertNotIn("vacuum.start", [svc for svc, _ in self.calls])
+        self.assertEqual(self.p.D["phase"], "idle")
+        self.assertIn("does not read Upstairs", self.p.D["runs"][-1]["why"])
+
+    def test_a_paused_run_resumes_only_on_our_map(self):
+        self.run_until_start()
+        self.S("vacuum.up", "cleaning")
+        self.occ({"hall": "occupied"})
+        self.tick()
+        self.S("vacuum.up", "paused")
+        self.occ({})
+        self.S("select.up_map", "unknown")             # lost its map while it waited
+        calls = self.tick(5) + self.tick(10) + self.tick(11)     # when it would otherwise resume
+        self.assertNotIn(("vacuum.send_command", {"entity_id": "vacuum.up", "command": "resume_segment_clean"}), calls)
+        self.assertIn(("vacuum.return_to_base", {"entity_id": "vacuum.up"}), calls)
+        self.assertEqual(self.p.D["phase"], "docking")
+
     def test_a_released_hold_goes_back_to_its_place_in_the_queue(self):
         self.S("input_boolean.up_autopilot", "off")
         self.S("vacuum.up", "cleaning")                # busy: nothing launches while the queue is rearranged

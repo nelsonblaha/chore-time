@@ -1571,6 +1571,11 @@ class Pilot:
     def launch(self, now):
         gr = self.D["groups"][self.D["gi"]]
         if gr["mode"] == "whole_floor":
+            # the robot's own start cleans whatever map it has loaded: only ever on ours, read back just now
+            if not self.map_verified():
+                self.log("launch_refused", mode="whole_floor", map_selected=self.get(MAP_SELECT).get("state"))
+                self.finish("nothing sent: the robot's map does not read %s" % MAP_NAME.strip(), now)
+                return
             self.call("vacuum.start", {"entity_id": VAC})
             self.D.update(group_started=now, saw_clean=False, device_task_acknowledged=False, fan=None, docked_since=0)
             self.log("launch", rooms=[], mode="whole_floor")
@@ -1675,6 +1680,8 @@ class Pilot:
             return "retrying at %s" % datetime.fromtimestamp(item["next_attempt"]).strftime("%H:%M")
         if now - self.D.get("pinned_at", 0) < PIN_SETTLE_S:
             return "letting the robot's map settle"
+        if item.get("whole_floor") and not self.map_verified():
+            return "waiting for the robot to report its %s map" % MAP_NAME.strip()
         if vs not in ("docked", "idle", "charging"):
             return "waiting for current robot work (%s)" % vs
         if incl == "on":
@@ -2080,6 +2087,8 @@ class Pilot:
                     self.finish("done", now)
             elif now - D.get("run_started", now) > MAX_RUN_S:
                 self.finish("run too old to continue", now)
+            elif now - D.get("pinned_at", 0) < PIN_SETTLE_S:
+                info["why"] = "letting the robot's map settle"
             elif hold:
                 info["why"] = "manual clean queued: " + hold
             elif request_run and not request_next_ready:
@@ -2112,6 +2121,10 @@ class Pilot:
                 elif now - D.get("pause_sent", D["paused_at"]) >= 30:
                     self.call("vacuum.pause", {"entity_id": VAC})
                     D["pause_sent"] = now
+            elif vs == "paused" and min(q, age) >= RESUME_QUIET_S and self.map_conflict():
+                self.call("vacuum.return_to_base", {"entity_id": VAC})     # its mission's map is no longer ours
+                D["phase"] = "docking"
+                self.log("resume_refused", map_selected=self.get(MAP_SELECT).get("state"))
             elif vs == "paused" and min(q, age) >= RESUME_QUIET_S:
                 self.call("vacuum.send_command", {"entity_id": VAC, "command": "resume_segment_clean"})
                 D.update(phase="resuming", resume_at=now)
@@ -2135,7 +2148,7 @@ class Pilot:
             elif vs == "cleaning":
                 D["phase"] = "running"
             elif now - D.get("resume_at", now) > 30:
-                if vs == "paused" and not D.get("resume_fallback"):
+                if vs == "paused" and not D.get("resume_fallback") and not self.map_conflict():
                     self.call("vacuum.send_command", {"entity_id": VAC, "command": "resume_segment_clean"})
                     D.update(resume_fallback=True, resume_at=now)
                     self.log("resume_retry")
@@ -2231,7 +2244,7 @@ class Pilot:
             return
         other = self.other_map()
         if other:
-            if now - D.get("pinned_at", 0) > 60:
+            if now - D.get("pinned_at", 0) > 60 and self.get(VAC).get("state") == "docked":
                 D["pinned_at"] = now
                 self.call("select.select_option", {"entity_id": MAP_SELECT, "option": MAP_NAME})
                 self.log("pin_map", was=other, to=MAP_NAME)
@@ -2239,7 +2252,7 @@ class Pilot:
         if self.get(MAP_SELECT).get("state") != "unknown":
             D["unknown_pins"] = 0           # ours (or the select is unavailable, which no load can fix)
             return
-        if not self.docked_and_idle():
+        if not self.docked_and_idle() or self.get(VAC).get("state") != "docked":
             return
         n = int(D.get("unknown_pins") or 0)
         if n and now - D.get("pinned_at", 0) < PIN_UNKNOWN_BACKOFF_S[min(n, len(PIN_UNKNOWN_BACKOFF_S)) - 1]:
@@ -2247,6 +2260,19 @@ class Pilot:
         D["pinned_at"], D["unknown_pins"] = now, n + 1
         self.call("select.select_option", {"entity_id": MAP_SELECT, "option": MAP_NAME})
         self.log("pin_map", was="unknown", to=MAP_NAME, attempt=n + 1)
+
+    def map_verified(self):
+        """the robot reports our map loaded right now (exact option written, compared without padding)"""
+        if not (MAP_SELECT and MAP_NAME):
+            return True
+        return str(self.get(MAP_SELECT).get("state") or "").strip() == MAP_NAME.strip()
+
+    def map_conflict(self):
+        """the robot positively reports no loaded map, or another one (an unavailable select tells nothing)"""
+        if not (MAP_SELECT and MAP_NAME):
+            return False
+        m = str(self.get(MAP_SELECT).get("state") or "unavailable").strip()
+        return m != "unavailable" and m != MAP_NAME.strip()
 
     def docked_and_idle(self):
         """definitely at rest on the dock: charging (or charged), its cleaning flag off, and no run or request of ours"""
