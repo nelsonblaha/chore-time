@@ -123,6 +123,84 @@ class Upstairs(unittest.TestCase):
                          ("select.up_mode", "smart_mode", "smart_mode"))
         self.assertFalse([c for c in calls if c[0] in ("select.select_option", "vacuum.set_fan_speed")])
 
+    def enable_power_policy(self, vacant):
+        self.va.configure(dict(UP, full_power_vacancy="sensor.house"))
+        self.S("sensor.house", "vacant" if vacant else "occupied", expires_at=self.now[0] + 25)
+        self.H[OCC]["attributes"].update(expected=0, people_min=0, people_max=0, unexplained=0)
+        self.p.D["power_evidence_at"] = self.now[0]
+
+    def test_quiet_home_and_night_max_plus_only_with_two_live_vacancy_reports(self):
+        self.enable_power_policy(False)
+        self.assertEqual(self.p.tier(), "quiet")
+        self.p.start(["Hall"], self.now[0])
+        self.assertEqual(self.calls[-1][1]["fan_speed"], "quiet")
+        self.assertEqual(self.calls[-1][1]["cleaning_mode"], "vac_and_mop")
+        self.enable_power_policy(True)
+        self.assertEqual(self.p.tier(), "max_plus")
+        for key, bad in (("expected", 1), ("people_max", 1), ("roster_complete", False),
+                         ("unexplained", None), ("valid_until", self.now[0]-1)):
+            with self.subTest(key=key):
+                attrs = self.H[OCC]["attributes"]
+                good, attrs[key] = attrs[key], bad
+                self.assertEqual(self.p.tier(), "quiet")
+                attrs[key] = good
+        self.now[0] += 26
+        self.assertEqual(self.p.tier(), "quiet")
+        self.now[0] += 12 * 3600
+        self.occ({})
+        self.enable_power_policy(True)
+        self.assertEqual(self.p.tier(), "quiet")
+
+    def test_recent_quiet_cleans_coalesce_and_max_completion_survives_later_quiet(self):
+        now = self.now[0]
+        self.enable_power_policy(True)
+        self.p.room_cleaning_sensor = "sensor.native_jobs"
+        self.p.D["room_credit_since"] = now - 20 * 86400
+        self.p.D["visits"] = {r: now-100 for r in UP["segments"]}
+        rows = {r: {"last_completed": now-2, "last_full_power": now-1*86400} for r in UP["segments"]}
+        rows["Study"]["last_full_power"] = now-5*86400
+        rows["Hall"]["last_full_power"] = now-4*86400
+        self.S("sensor.native_jobs", "ready", full_power_history=True, rooms=rows, updated_at=now)
+        self.p.update_room_cleaning(None, now)
+        self.assertEqual(self.p.eligible(), ["Study", "Hall"])
+        self.S("input_boolean.bedroom_guest", "on")
+        self.p.D["full_power_visits"].pop("Bedroom")
+        self.assertNotIn("Bedroom", self.p.eligible())
+        rows["Study"] = {"last_completed":now-1}  # later routine clean conveys no new Max+ evidence
+        self.p.update_room_cleaning(None, now)
+        self.assertEqual(self.p.segment_status()["Study"]["last_full_power"], now-5*86400)
+        self.p.start(self.p.eligible(), now)
+        self.assertEqual(self.calls[-1][1]["rooms"], ["Study"])
+        self.assertEqual(self.calls[-1][1]["fan_speed"], "max_plus")
+        self.assertTrue(all(g["full_power_only"] for g in self.p.D["groups"]))
+        self.assertEqual(self.p.remaining_rooms(), [])  # deep-only retries never become routine debts
+        self.enable_power_policy(False)
+        self.assertEqual(self.p.eligible(), [])
+        self.p.D["gi"] = 1
+        self.calls.clear()
+        self.p.launch(now+10)
+        self.assertFalse(any(service=="script.vacuum_clean_rooms" for service, _ in self.calls))
+        self.assertFalse(self.p.D.get("incomplete"))
+
+    def test_homecoming_holds_resume_until_robot_itself_reports_quiet(self):
+        self.enable_power_policy(True)
+        self.p.start(["Hall"], self.now[0])
+        self.S("vacuum.up", "cleaning", fan_speed="max_plus")
+        self.S("binary_sensor.up_cleaning", "on")
+        self.enable_power_policy(False)
+        self.tick(1)
+        self.assertIn(("vacuum.set_fan_speed", {"entity_id":"vacuum.up","fan_speed":"quiet"}), self.calls)
+        self.assertIn(("vacuum.pause", {"entity_id":"vacuum.up"}), self.calls)
+        self.assertEqual(self.p.D["phase"], "paused")
+        self.S("vacuum.up", "paused", fan_speed="max_plus")
+        self.tick(35)
+        self.assertEqual(self.p.D["phase"], "paused")
+        self.S("vacuum.up", "paused", fan_speed="quiet")
+        self.tick(35)
+        self.tick(35)
+        self.assertIn(self.p.D["phase"], ("running","resuming"))
+        self.assertEqual(self.p.D["applied"]["fan"], "quiet")
+
     SETTING_WRITES = ("select.select_option", "vacuum.set_fan_speed", "number.set_value")
 
     def refused_run(self, meanwhile=None):

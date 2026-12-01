@@ -27,6 +27,7 @@ More robots: each gets its own copy (server loads this module once per house.jso
                   or when no way through open monitored passages avoids one. Held tidy rooms are published as
                   `route_faults`.
   smart_mode      "always" | "day": the robot's own automatic mode (it picks vacuum or mop per room)
+  full_power_vacancy  whole-house vacancy evidence for Quiet routine runs and verified daytime Max+ catch-up
   tvs             which TVs count as someone here ([] = none on this floor)
 """
 import json
@@ -70,6 +71,7 @@ TV_IDS = None    # TVs that count as "someone here" (None = every TV; [] = none,
 SLEEP_PROTECTION = {}
 GUESTS = {}      # segment -> a "guest staying here" switch: skip that room while it's on
 UNTIDY_BLOCKS = False   # a vacuum-unsafe tidy_space is never entered until explicitly made vacuum-ready
+FULL_POWER_VACANCY = None
 SMART = None     # "always" | "day": the robot's own automatic mode (it picks vacuum/mop per room); night keeps quiet tiers
 
 TIDINESS_RANK = {"vacuum_unsafe": 0, "vacuum_ready": 1, "adult_inspected": 2}
@@ -150,6 +152,8 @@ def configure(v):
     DISPATCH = v.get("dispatch_script")   # e.g. script.downstairs_vacuum_dispatch {pin_only|whole_floor|resume_only}
     BACKOFF = v.get("failed_start_backoff", True)   # false while someone is fixing the robot: retry every window
     FLOOR = v.get("floor") or OCC.get("floor") or "downstairs"   # for the status sentence
+    global FULL_POWER_VACANCY
+    FULL_POWER_VACANCY = v.get("full_power_vacancy")
     UNTIDY_BLOCKS, SMART = bool(v.get("untidy_blocks")), v.get("smart_mode")
 
 
@@ -283,6 +287,21 @@ class Pilot:
     def tier(self):
         h = datetime.fromtimestamp(time.time()).hour
         if h >= NIGHT[0] or h < NIGHT[1]:
+            return "quiet"
+        if FULL_POWER_VACANCY:
+            now = time.time()
+            house = self.get(FULL_POWER_VACANCY)
+            expiry = (house.get("attributes") or {}).get("expires_at")
+            if house.get("state") != "vacant" or type(expiry) not in (int, float) or not now < expiry <= now + 30:
+                return "quiet"
+            roster = self.get(OCC["sensor"])
+            attrs = roster.get("attributes") or {}
+            until = attrs.get("valid_until")
+            if (roster.get("state") == "ok" and attrs.get("roster_complete") is True
+                    and type(until) in (int, float) and now < until <= now + 120
+                    and all(type(attrs.get(k)) is int and attrs[k] == 0
+                            for k in ("expected", "people_min", "people_max", "unexplained"))):
+                return "max_plus"
             return "quiet"
         if not any(self.g["adult_home"](a, self.tok) for a in self.g["ADULTS"]) and \
                 (not UPSTAIRS or self.get(UPSTAIRS).get("state") == "off"):
@@ -1301,7 +1320,11 @@ class Pilot:
 
     def eligible(self):
         sealed = self.sealed_segments()
-        return [seg for seg, d in self.segment_status().items() if d["eligible"] and seg not in sealed]
+        status = self.segment_status()
+        rooms = [seg for seg, d in status.items() if d["eligible"] and seg not in sealed]
+        if FULL_POWER_VACANCY and self.tier() == "max_plus":
+            rooms.sort(key=lambda r: (status[r]["last_full_power"], status[r]["last_robot"]))
+        return rooms
 
     def remaining_rooms(self):
         """Segments not yet proved complete in the current run.
@@ -1314,7 +1337,7 @@ class Pilot:
         i = int(self.D.get("gi") or 0)
         if self.D.get("phase") == "between":
             i += 1
-        return list(dict.fromkeys(r for g in groups[i:] for r in (g.get("rooms") or [])))
+        return list(dict.fromkeys(r for g in groups[i:] if not g.get("full_power_only") for r in (g.get("rooms") or [])))
 
     def completed(self, rooms):
         """Remove successfully completed segments from the persistent retry set."""
@@ -1359,6 +1382,8 @@ class Pilot:
         all_spaces = self.g["HOUSE"].get("tidy_spaces") or []
         tidy = st.get("tidy_spaces") or {}
         out = {}
+        deep_window = (FULL_POWER_VACANCY and self.tier() == "max_plus"
+                       and 0 <= now - self.D.get("power_evidence_at", 0) < 180)
         for seg in list(dict.fromkeys(SEGMENTS + list(SEG_CHORE) + list(SCHEDULE))):
             cids = list(SEG_CHORE.get(seg) or [])
             # the map rooms this robot area really covers: explicit in house.json (a kids' job can span several robot
@@ -1380,6 +1405,8 @@ class Pilot:
             tidied = max([x.get("last_clean") or 0 for x in xs] or [0])
             d["tidied"] = tidied
             every = float(sch.get("every_h", EVERY_H)) * 3600
+            if FULL_POWER_VACANCY:
+                d["last_full_power"] = self.D.get("full_power_visits", {}).get(seg, 0)
             d["next_due"] = last + every if last else now
             mapped = [sp for sp in all_spaces if set(sp.get("map_rooms") or [sp["id"]]) & set(rooms)]
             unsafe_rows = [sp for sp in mapped if not room_vacuum_safe(tidy.get(sp["id"]) or {})]
@@ -1426,6 +1453,8 @@ class Pilot:
                 d["eligible"], d["why"] = True, "due: every %g days" % (every / 86400)
             elif cids and all(x.get("clean_until") for x in xs) and tidied > last:
                 d["eligible"], d["why"] = True, "a tidy just passed (floor clear)"
+            elif deep_window and now - d["last_full_power"] >= every:
+                d.update(eligible=True, full_power_only=True, why="due for a confirmed Max+ clean")
             else:
                 left = every - (now - last)
                 d["why"] = "next due in %s" % (("%dh" % (left // 3600)) if left >= 3600 else ("%dm" % (left // 60)))
@@ -1760,6 +1789,8 @@ class Pilot:
         if (row.get("state") != "ready" or not isinstance(rooms, dict)
                 or not isinstance(attrs.get("updated_at"), (int, float)) or not 0 <= now - attrs["updated_at"] < 180):
             return 0
+        if FULL_POWER_VACANCY and attrs.get("full_power_history") is True:
+            self.D["power_evidence_at"] = attrs["updated_at"]
         if "room_credit_since" not in self.D:
             # Carry pre-migration schedule dates through their original due date.
             # They are never exposed as confirmed cleans or used for new requests.
@@ -1769,6 +1800,10 @@ class Pilot:
         for name, info in rooms.items():
             if name not in SEGMENTS or not isinstance(info, dict):
                 continue
+            full = info.get("last_full_power")
+            if FULL_POWER_VACANCY and type(full) in (float, int) and 0 < full <= now:
+                visits = self.D.setdefault("full_power_visits", {})
+                visits[name] = max(visits.get(name, 0), full)
             finished = info.get("last_completed")
             if type(finished) in (int, float) and self.D["visits"].get(name, 0) < finished <= now:
                 self.D["visits"][name] = finished
@@ -1779,7 +1814,8 @@ class Pilot:
         # provisionally recorded as normal. Restore only this run's requested rooms.
         run = (self.D.get("runs") or [{}])[-1]
         if run.get("kind") == "auto" and run.get("why") in ("done", "robot reported interrupted cleaning"):
-            targeted = [name for group in run.get("groups", []) for name in group.get("rooms", [])]
+            targeted = [name for group in run.get("groups", []) if not group.get("full_power_only")
+                        for name in group.get("rooms", [])]
             interrupted = []
             for name in targeted:
                 last = (rooms.get(name) or {}).get("last_job") or {}
@@ -1834,6 +1870,8 @@ class Pilot:
 
     # --- runs ------------------------------------------------------------------------------------
     def smart_now(self):
+        if FULL_POWER_VACANCY:
+            return False
         if SMART == "always":
             return True
         h = datetime.fromtimestamp(time.time()).hour
@@ -1855,6 +1893,15 @@ class Pilot:
             self.log("launch", rooms=[], mode="whole_floor")
             return
         fan = "smart_mode" if gr["mode"] == "smart_mode" else self.tier()
+        if gr.get("full_power_only") and fan != "max_plus":
+            # Vacancy can end after planning, including while docked between segments.
+            self.log("full_power_deferred", rooms=gr["rooms"])
+            if self.D["gi"] + 1 < len(self.D["groups"]):
+                self.D.update(phase="between", between_since=now)
+            else:
+                self.finish("full-power window closed", now)
+            return
+        self.D.pop("quiet_retry_at", None)
         # The run's mode and suction travel with the dispatch: the clean script sets them only after it has
         # verified the map and rooms, just before it sends the rooms, and only where they differ. A docked robot
         # sounds on every setting it receives; set up front, a request the script refused rang it twice an hour
@@ -1897,7 +1944,7 @@ class Pilot:
         mop = [r for r in rooms if r in MOP]
         if whole_floor:
             groups = [{"mode": "whole_floor", "rooms": []}]
-        elif one_at_time:
+        elif one_at_time or (FULL_POWER_VACANCY and run_kind == "auto"):
             smart = self.smart_now()
             groups = [{"mode": "smart_mode" if smart else ("vac_and_mop" if r in MOP else "vacuum"), "rooms": [r]}
                       for r in rooms]
@@ -1908,6 +1955,14 @@ class Pilot:
             groups = [{"mode": "smart_mode", "rooms": list(rooms)}]
         if not whole_floor:
             groups = self.split_unsafe_groups(groups)
+            if FULL_POWER_VACANCY and run_kind == "auto" and not explore:
+                status = self.segment_status()
+                groups = [g for g in groups if status[g["rooms"][0]]["eligible"]]
+                if not groups:
+                    return
+                for group in groups:
+                    if status[group["rooms"][0]].get("full_power_only"):
+                        group["full_power_only"] = True
         self.D.update(phase="running", groups=groups, gi=0, run_started=now, paused_at=0, pauses=[], trouble=None,
                       clean_first=0, clean_last=0, saw_clean=False, docked_since=0, docking_since=0,
                       resume_fallback=False, explore=explore, run_kind=run_kind, applied={}, dispatched=None,
@@ -2020,7 +2075,7 @@ class Pilot:
         cancel_forget = bool(D.pop("cancel_forget", False))
         if run_kind == "manual":
             self.finish_manual(why == "done", why, now)
-        elif not D.get("explore") and not cancel_forget:
+        elif why != "full-power window closed" and not D.get("explore") and not cancel_forget:
             if why == "done":
                 self.completed(run_rooms)
             else:
@@ -2150,6 +2205,34 @@ class Pilot:
             self.call("number.set_value", {"entity_id": VOICE, "value": self.D["voice_day"]})
             self.log("voice", to=self.D["voice_day"])
 
+    def require_quiet(self, vacuum, now):
+        """A managed room run must read Quiet before it continues in an occupied house."""
+        d = self.D
+        group = (d.get("groups") or [{}])[d.get("gi", 0)]
+        if group.get("mode") == "whole_floor" or self.tier() == "max_plus":
+            return False
+        actual = (vacuum.get("attributes") or {}).get("fan_speed")
+        if actual == "quiet":
+            if d.pop("quiet_retry_at", None) is not None:
+                d.setdefault("applied", {})["fan"] = "quiet"
+                d["fan"] = "quiet"
+            return False
+        if now >= d.get("quiet_retry_at", 0):
+            d["quiet_retry_at"] = now + 30
+            # Existing Smart jobs may survive an upgrade. A fan-only command is refused in Smart.
+            mode = self.get(MODE_SEL).get("state")
+            if mode == "smart_mode" and len(group.get("rooms", [])) == 1:
+                wanted = "vac_and_mop" if group["rooms"][0] in MOP else "vacuum"
+                self.call("select.select_option", {"entity_id": MODE_SEL, "option": wanted})
+                if self.get(MODE_SEL).get("state") == wanted:
+                    d.setdefault("applied", {})["mode"] = wanted
+            self.call("vacuum.set_fan_speed", {"entity_id": VAC, "fan_speed": "quiet"})
+            if (self.get(VAC).get("attributes") or {}).get("fan_speed") == "quiet":
+                d.setdefault("applied", {})["fan"] = "quiet"
+                d["fan"] = "quiet"
+                return False
+        return True
+
     def tick(self):
         now = time.time()
         D = self.D
@@ -2181,6 +2264,10 @@ class Pilot:
         pause_signal = self.requested_presence_pause(now) if request_run else self.presence_pause(
             now, include_path=ph == "running" and vs == "cleaning" and D.get("run_kind") != "manual")
         self.publish_presence_pause(pause_signal, now)
+        quiet_hold = bool(FULL_POWER_VACANCY and ph in ("running", "paused", "resuming")
+                          and vs in ("paused", "cleaning") and self.require_quiet(v, now))
+        if quiet_hold:
+            pause_signal = {"reason": "waiting for confirmed Quiet suction"}
         if ph in ("paused", "resuming") and (DOCK_SEGMENT or UNTIDY_BLOCKS) and D.get("groups"):
             group = D["groups"][D["gi"]]
             manual = next((item for item in D.get("manual_queue", []) if item["id"] == D.get("manual_active")), {})
@@ -2321,12 +2408,13 @@ class Pilot:
                 D["clean_first"] = D.get("clean_first") or now
                 D["clean_last"] = now
                 who = None if D.get("run_kind") == "manual" or not pause_signal else pause_signal["reason"]
-                if who:
+                if quiet_hold or who:
+                    who = who or pause_signal["reason"]
                     self.call("vacuum.pause", {"entity_id": VAC})
                     D.update(phase="paused", paused_at=now, pause_sent=now, resume_fallback=False, occ_quiet_since=None)
                     D["pauses"].append({"ts": now, "who": who, "robot_in": D.get("cur")})
                     self.log("pause", who=who, robot_in=D.get("cur"))
-                elif (D.get("groups") or [{}])[D.get("gi", 0)].get("mode") != "smart_mode":
+                elif not FULL_POWER_VACANCY and (D.get("groups") or [{}])[D.get("gi", 0)].get("mode") != "smart_mode":
                     t = self.tier()
                     if t != D.get("fan") and (v.get("attributes") or {}).get("fan_speed") != t:
                         self.call("vacuum.set_fan_speed", {"entity_id": VAC, "fan_speed": t})
@@ -2645,7 +2733,9 @@ class Pilot:
                                 "why": D.get("incomplete_why")},
                  "visits": {k: datetime.fromtimestamp(t).strftime("%a %H:%M") for k, t in D["visits"].items()},
                  "segments": status, "route_faults": self.route_faults(status), "route_dock": DOCK_SEGMENT,
-                 "suction_now": self.tier(), "phase": D["phase"],
+                 "suction_now": ((self.get(VAC).get("attributes") or {}).get("fan_speed") or "unknown"
+                                 if FULL_POWER_VACANCY else self.tier()),
+                 **({"suction_target": self.tier()} if FULL_POWER_VACANCY else {}), "phase": D["phase"],
                  "last_event": D.get("last_event"), "runs": D["runs"][-5:],
                  "last_run": ("%s: %s" % (datetime.fromtimestamp(D["runs"][-1]["end"]).strftime("%a %H:%M"), D["runs"][-1]["why"])
                               if D["runs"] and D["runs"][-1].get("end") else None),
