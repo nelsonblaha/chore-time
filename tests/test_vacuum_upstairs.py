@@ -947,6 +947,15 @@ class Upstairs(unittest.TestCase):
         self.S("vacuum.up", "cleaning")
         self.assertNotIn("select.select_option", [c[0] for c in self.tick(120)])   # never while it drives
 
+    def test_a_known_other_map_is_never_changed_while_the_dock_is_busy_with_the_robot(self):
+        self.va.PIN_MAP, self.va.STATUS = True, "sensor.up_status"
+        self.S("select.up_map", "Map 2")
+        for st in ("washing_the_mop", "emptying_the_bin", "returning_home"):
+            self.S("sensor.up_status", st)
+            self.assertEqual(self.map_loads(self.tick(90)), [], st)
+        self.S("sensor.up_status", "charging_complete")
+        self.assertEqual(len(self.map_loads(self.tick(90))), 1)
+
     def map_loads(self, calls):
         return [c for c in calls if c == ("select.select_option", {"entity_id": "select.up_map", "option": "Upstairs"})]
 

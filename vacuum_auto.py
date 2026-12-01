@@ -2244,7 +2244,7 @@ class Pilot:
             return
         other = self.other_map()
         if other:
-            if now - D.get("pinned_at", 0) > 60 and self.get(VAC).get("state") == "docked":
+            if now - D.get("pinned_at", 0) > 60 and self.at_rest_on_dock():
                 D["pinned_at"] = now
                 self.call("select.select_option", {"entity_id": MAP_SELECT, "option": MAP_NAME})
                 self.log("pin_map", was=other, to=MAP_NAME)
@@ -2252,7 +2252,7 @@ class Pilot:
         if self.get(MAP_SELECT).get("state") != "unknown":
             D["unknown_pins"] = 0           # ours (or the select is unavailable, which no load can fix)
             return
-        if not self.docked_and_idle() or self.get(VAC).get("state") != "docked":
+        if not self.docked_and_idle() or not self.at_rest_on_dock():
             return
         n = int(D.get("unknown_pins") or 0)
         if n and now - D.get("pinned_at", 0) < PIN_UNKNOWN_BACKOFF_S[min(n, len(PIN_UNKNOWN_BACKOFF_S)) - 1]:
@@ -2273,6 +2273,12 @@ class Pilot:
             return False
         m = str(self.get(MAP_SELECT).get("state") or "unavailable").strip()
         return m != "unavailable" and m != MAP_NAME.strip()
+
+    def at_rest_on_dock(self):
+        """read fresh at the map-write boundary: docked and charging (not washing, emptying or about to leave)"""
+        if self.get(VAC).get("state") != "docked":
+            return False
+        return not STATUS or self.get(STATUS).get("state") in ("charging", "charging_complete")
 
     def docked_and_idle(self):
         """definitely at rest on the dock: charging (or charged), its cleaning flag off, and no run or request of ours"""
