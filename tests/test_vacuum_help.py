@@ -323,7 +323,7 @@ class RobotHeroJobs(Case):
         self.assertFalse(st["board"]["kitchen"]["clean_until"])
         self.assertEqual(self.job("help_rescue_down").get("closed"), "on_demand")
         self.app.post("/api/bedtime", {"by": "jordan", "on": False})
-        self.tick()
+        self.tick(time.time() + 61)
         self.assertIsNone(self.job("help_rescue_down").get("closed"))
 
     def test_fixed_by_a_grownup_and_nobody_took_it_closes_again(self):
