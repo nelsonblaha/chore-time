@@ -91,10 +91,13 @@ class VacuumButtonApiTest(unittest.TestCase):
         self.assertEqual(self.post(dict(body, gesture="map_vacant_off", request_id="map_vacant_off"),
                                    self.token)[0], 200)
         self.assertEqual(self.app.s.read_events(), events)
-        self.assertEqual(self.post(dict(body, gesture="map_now_on", request_id="map_now_on"),
-                                   self.token)[0], 200)
+        self.assertEqual(self.post(dict(body, gesture="map_now_on", request_id="broad-map-now"),
+                                   self.token)[0], 400)
+        self.assertEqual(self.app.s.read_events(), events)
+        self.assertEqual(self.post(dict(body, gesture="map_now_on", request_id="map_now_on",
+                                        map_room="right"), self.token)[0], 200)
         now_events = self.app.s.read_events()
-        self.assertEqual(now_events[-1]["spaces"], ["left", "right"])
+        self.assertEqual(now_events[-1]["spaces"], ["right"])
         self.assertEqual(len(now_events), len(events) + 1)
         self.assertEqual(self.post(dict(body, gesture="map_now_off", request_id="map_now_off"),
                                    self.token)[0], 200)

@@ -4718,6 +4718,9 @@ class H(BaseHTTPRequestHandler):
                 return self.send(400, {"ok": False, "rooms": [], "why": "unknown floor"})
             if not planner:
                 return self.send(503, {"ok": False, "rooms": [], "why": "vacuum planner is starting"})
+            if b.get("gesture") == "map_now_on" and b.get("map_room") is None:
+                return self.send(400, {"ok": False, "rooms": [],
+                                       "why": "Clean now requires the selected floorplan room"})
             with planner.lock:
                 result = planner.button_request(b)
                 if result.get("ok") and result.get("action") in (

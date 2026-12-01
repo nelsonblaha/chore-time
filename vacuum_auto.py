@@ -1007,7 +1007,7 @@ class Pilot:
             return {"ok": False, "rooms": [], "why": "unknown room: " + unknown[0]}
         tile = body.get("map_room")
         if tile is not None:
-            if (gesture != "map_vacant_on" or not isinstance(tile, str) or not supplied or
+            if (gesture not in ("map_vacant_on", "map_now_on") or not isinstance(tile, str) or not supplied or
                     any(tile not in self.confirmed_map_rooms({}, [seg]) for seg in supplied)):
                 return {"ok": False, "rooms": [], "why": "room does not belong to the selected vacuum segments"}
         D = self.D
