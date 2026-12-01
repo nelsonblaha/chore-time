@@ -956,6 +956,20 @@ class Upstairs(unittest.TestCase):
         self.S("sensor.up_status", "charging_complete")
         self.assertEqual(len(self.map_loads(self.tick(90))), 1)
 
+    def test_a_known_wrong_map_gets_the_same_admission_and_backoff_as_no_map(self):
+        """a switch that doesn't take used to be retried every minute: a recurring sound from an idle robot"""
+        self.docked_without_a_map()
+        self.S("select.up_map", "Map 2")
+        self.assertEqual(len(self.map_loads(self.tick())), 1)
+        self.assertEqual(sum(len(self.map_loads(self.tick(60))) for _ in range(28)), 0)
+        self.assertEqual(len(self.map_loads(self.tick(120))), 1)
+        self.p.D.update(phase="between", groups=[{"mode": "smart_mode", "rooms": ["Hall"]}] * 2, gi=0,
+                        between_since=self.now[0], run_started=self.now[0], pauses=[], saved={})
+        self.occ({"hall": "occupied"})
+        self.assertEqual(self.map_loads(self.tick(3 * 3600)), [])   # a run of ours: never mid-run
+        self.p.D.update(phase="idle", groups=[], manual_active="press-x")
+        self.assertEqual(self.map_loads(self.tick(3 * 3600)), [])   # a request of ours under way
+
     def map_loads(self, calls):
         return [c for c in calls if c == ("select.select_option", {"entity_id": "select.up_map", "option": "Upstairs"})]
 
@@ -975,7 +989,7 @@ class Upstairs(unittest.TestCase):
         self.assertEqual(len(self.map_loads(self.tick(1200))), 1)
         self.S("select.up_map", "Upstairs")           # it took: back to normal, a later loss starts over
         self.assertEqual(self.map_loads(self.tick()), [])
-        self.assertEqual(self.p.D["unknown_pins"], 0)
+        self.assertEqual(self.p.D["map_pins"], 0)
         self.S("select.up_map", "unknown")
         self.assertEqual(len(self.map_loads(self.tick())), 1)
 

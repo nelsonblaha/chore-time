@@ -42,7 +42,7 @@ BACKOFF = True
 PIN_MAP = False
 HELD_REQUESTS = {}    # house.json held_requests {request id: why}: a queued clean kept aside until someone decides
 PIN_SETTLE_S = 90     # no dispatch this soon after the robot was asked to load its map
-PIN_UNKNOWN_BACKOFF_S = (30 * 60, 2 * 3600, 8 * 3600, 24 * 3600)   # between loads that left the map unknown
+PIN_BACKOFF_S = (30 * 60, 2 * 3600, 8 * 3600, 24 * 3600)   # between map loads that did not take
 PROGRESS = CLEAN_TIME = None
 EXPLORE = {}
 SEGMENTS = []
@@ -2235,31 +2235,27 @@ class Pilot:
         return ph
 
     def pin_map(self, vs, now):
-        """pin_map: docked on another map (the robot picks its newest map by itself), load ours back, once a minute at
-        most. A robot that reports no loaded map at all (HA's map select reads unknown) gets ours only while it is
-        definitely docked and idle, and a load that leaves it unknown is retried after 30 min, 2 h, 8 h, then daily:
-        every load can sound, so it must never become a recurring one. Dispatch waits PIN_SETTLE_S after any load."""
+        """pin_map: a robot that is not on map_name (another map, or no map at all: HA's select reads unknown) gets ours,
+        only while it rests on the dock (docked, charging or charged, cleaning flag off) with no run or request of ours
+        under way, and a load that doesn't take is retried after 30 min, 2 h, 8 h, then daily: every load can sound,
+        so a failing switch must never become a recurring one. Dispatch waits PIN_SETTLE_S after any load."""
         D = self.D
         if not (PIN_MAP and MAP_SELECT and MAP_NAME) or vs != "docked":
             return
-        other = self.other_map()
-        if other:
-            if now - D.get("pinned_at", 0) > 60 and self.at_rest_on_dock():
-                D["pinned_at"] = now
-                self.call("select.select_option", {"entity_id": MAP_SELECT, "option": MAP_NAME})
-                self.log("pin_map", was=other, to=MAP_NAME)
+        m = str(self.get(MAP_SELECT).get("state") or "unavailable")
+        if m == "unavailable":
+            return                          # nothing to read or act on
+        if m.strip() == MAP_NAME.strip():
+            D["map_pins"] = 0               # ours: a later loss starts over
             return
-        if self.get(MAP_SELECT).get("state") != "unknown":
-            D["unknown_pins"] = 0           # ours (or the select is unavailable, which no load can fix)
+        if not (self.docked_and_idle() and self.at_rest_on_dock()):
             return
-        if not self.docked_and_idle() or not self.at_rest_on_dock():
+        n = int(D.get("map_pins") or 0)
+        if n and now - D.get("pinned_at", 0) < PIN_BACKOFF_S[min(n, len(PIN_BACKOFF_S)) - 1]:
             return
-        n = int(D.get("unknown_pins") or 0)
-        if n and now - D.get("pinned_at", 0) < PIN_UNKNOWN_BACKOFF_S[min(n, len(PIN_UNKNOWN_BACKOFF_S)) - 1]:
-            return
-        D["pinned_at"], D["unknown_pins"] = now, n + 1
+        D["pinned_at"], D["map_pins"] = now, n + 1
         self.call("select.select_option", {"entity_id": MAP_SELECT, "option": MAP_NAME})
-        self.log("pin_map", was="unknown", to=MAP_NAME, attempt=n + 1)
+        self.log("pin_map", was=m, to=MAP_NAME, attempt=n + 1)
 
     def map_verified(self):
         """the robot reports our map loaded right now (exact option written, compared without padding)"""
