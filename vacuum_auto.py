@@ -17,11 +17,15 @@ More robots: each gets its own copy (server loads this module once per house.jso
                   of explicit Clean-when-vacant requests. Invalid graph data falls back to whole-floor vacancy.
   guest_switches  {segment: switch}: skip a room while a guest stays there
   sleep_protection {segment: entity}: hold a room while the sleep guard is on or unavailable
-  untidy_blocks   true: a room marked untidy waits until it's tidy
+  untidy_blocks   true: a room marked untidy waits until it's tidy, and the robot never crosses it to reach another
+                  room; no tidiness-check probe goes into a known-untidy room
   segments.<name>.access_through [segment, ...]: rooms that every route from the dock to this segment crosses;
-                  if one is blocked, the segment behind it is blocked too. Do not list the dock/hub segment.
-  dock_segment    optional robot segment where the dock sits. Check alternate paths in the validated
-                  passage graph, crossing only mapped, accessible segments and open monitored passages.
+                  if one is blocked, the segment behind it is blocked too.
+  dock_segment    optional robot segment where the dock sits. Every route the robot could take from its dock in the
+                  validated passage graph is checked, not just one: the robot picks its own way, so a room is held when
+                  any way to it crosses a held room (untidy, guest, sleep, a kid's job), the dock's own room included,
+                  or when no way through open monitored passages avoids one. Held tidy rooms are published as
+                  `route_faults`.
   smart_mode      "always" | "day": the robot's own automatic mode (it picks vacuum or mop per room)
   tvs             which TVs count as someone here ([] = none on this floor)
 """
@@ -53,6 +57,9 @@ SEG_ROOMS = {}   # segment -> floor-plan room ids it covers (house.json segments
 SEG_CHORE = {}   # robot segment name -> chore whose passed tidy makes it eligible (others: never automatic)
 DOCK_SEGMENT = None
 TRANSIT = {}     # segment -> robot rooms every route from the dock to it must cross
+ROUTE_KIND_TEXT = {"untidy": "marked untidy", "guest": "a guest is staying there",
+                   "sleep": "protected for sleep", "chore": "a kid's job is in progress there"}
+ROUTE_WALK_LIMIT = 200000   # simple routes explored per check; past this the map is treated as unusable (held)
 MOP = set()      # segments that get vacuum + mop; the rest vacuum only
 SENSORS = {}     # person-evidence sensor -> the segment it sits in (the robot trips its own room's sensors)
 HELD = set()     # of those, sensors whose On holds for many minutes (a thermostat's motion): only the turn-on counts
@@ -1359,9 +1366,13 @@ class Pilot:
             d["tidied"] = tidied
             every = float(sch.get("every_h", EVERY_H)) * 3600
             d["next_due"] = last + every if last else now
-            untidy = [sp["name"] for sp in all_spaces if set(sp.get("map_rooms") or [sp["id"]]) & set(rooms)
-                      and (tidy.get(sp["id"]) or {}).get("state") == "untidy"]
+            mapped = [sp for sp in all_spaces if set(sp.get("map_rooms") or [sp["id"]]) & set(rooms)]
+            untidy = [sp["name"] for sp in mapped if (tidy.get(sp["id"]) or {}).get("state") == "untidy"]
             messy = untidy if UNTIDY_BLOCKS else []
+            states = [(tidy.get(sp["id"]) or {}).get("state") for sp in mapped]
+            d["spaces"] = [sp["id"] for sp in mapped]
+            d["untidy_spaces"] = [sp["id"] for sp in mapped if (tidy.get(sp["id"]) or {}).get("state") == "untidy"]
+            d["tidy"] = "untidy" if untidy else ("tidy" if states and all(x == "tidy" for x in states) else "unknown")
             caught = any((tidy.get(sp["id"]) or {}).get("robot_catch_at") for sp in all_spaces
                          if set(sp.get("map_rooms") or [sp["id"]]) & set(rooms))
             if any(c in busy for c in cids) or any(x.get("pending_by") for x in xs):
@@ -1406,7 +1417,8 @@ class Pilot:
                     d["why"] += " · may run while occupied elsewhere after 20 clear minutes"
                 else:
                     d["why"] += " · goes next time the floor is empty 20 min"
-            elif EXPLORE and untidy and not caught and (not d["blocked"] or messy and d["why"].startswith("marked untidy")):
+            elif EXPLORE and not UNTIDY_BLOCKS and untidy and not caught and not d["blocked"]:
+                # a tidiness-check probe drives into a room known to be untidy: never where untidy rooms block
                 d["explore"] = True   # untidy, and not held back for any other reason
                 d["why"] += " · the robot may explore it to check tidiness while the kids are home"
             out[seg] = d
@@ -1441,39 +1453,85 @@ class Pilot:
             if not changed:
                 break
         if DOCK_SEGMENT:
-            reachable = self.reachable_from_dock(out)
+            barriers = self.route_barriers(out)
+            routes = self.routes_from(DOCK_SEGMENT, barriers)
             for seg, row in out.items():
-                if seg not in reachable and row.get("block_kind") in (None, "untidy"):
-                    row.update(eligible=False, blocked=True, block_kind="transit",
-                               why="no open, passable route from " + DOCK_SEGMENT)
-                    row.pop("explore", None)
+                route = routes.get(seg) if routes is not None else {"reason": "no_route_map", "blockers": []}
+                row["route"] = route
+                if route is None or row.get("block_kind") not in (None, "untidy"):
+                    continue          # safe, or already held for its own guest/sleep/job reason or a declared transit
+                row.update(eligible=False, blocked=True, block_kind="transit", why=self.route_text(route))
+                if route["blockers"]:
+                    first = route["blockers"][0]
+                    row.update(blocked_by=first["segment"], transit_root=first["segment"],
+                               transit_block_kind=first["kind"])
+                row.pop("explore", None)
         return out
 
-    def reachable_from_dock(self, status):
-        """Include destinations at the edge of a clear route, but never cross a blocked room."""
+    def route_barriers(self, status):
+        """Rooms the robot must never cross on its way somewhere else: {segment: {"kinds": [...], "spaces": [...]}}.
+        Untidiness is per floor-plan tile, so a native area that is only partly untidy names just the untidy tiles."""
+        out = {}
+        for seg, row in status.items():
+            kinds = ["untidy"] if UNTIDY_BLOCKS and row.get("untidy_spaces") else []
+            if row.get("blocked") and row.get("block_kind") in ("guest", "sleep", "chore"):
+                kinds.append(row["block_kind"])
+            if kinds:
+                out[seg] = {"kinds": kinds, "spaces": list(row.get("untidy_spaces") or []) if "untidy" in kinds else []}
+        return out
+
+    def route_text(self, route):
+        reason, blockers = route["reason"], route["blockers"]
+        if reason == "no_route_map":
+            return "no validated route map from " + DOCK_SEGMENT
+        if not blockers:
+            return "no open, passable route from " + DOCK_SEGMENT
+        names = {sp["id"]: sp["name"] for sp in self.g["HOUSE"].get("tidy_spaces") or []}
+        named = []
+        for b in blockers:
+            bits = []
+            if b["spaces"]:
+                tiles = [names.get(x, x) for x in b["spaces"]]
+                bits.append(("%s marked untidy" % " and ".join(tiles)) if tiles != [b["segment"]] else "marked untidy")
+            bits += [ROUTE_KIND_TEXT[k] for k in b["kinds"] if k != "untidy"]
+            named.append("%s (%s)" % (b["segment"], "; ".join(bits)))
+        if reason == "unsteerable_route_risk":
+            return "the robot could go from %s through %s; it can't be kept to the clean way" % (
+                DOCK_SEGMENT, ", ".join(named))
+        must = [n for n, b in zip(named, blockers) if b.get("unavoidable")]
+        rest = [n for n, b in zip(named, blockers) if not b.get("unavoidable")]
+        if not must:
+            return "every way from %s crosses one of %s" % (DOCK_SEGMENT, ", ".join(rest))
+        return "every way from %s crosses %s%s" % (DOCK_SEGMENT, ", ".join(must),
+                                                   "; other ways also cross " + ", ".join(rest) if rest else "")
+
+    def route_graph(self):
+        """HA's validated passage graph between this robot's segments,
+        {segment: {neighbour: [(from_room, to_room, contact or None, health entity or None), ...]}}, or None when it
+        is missing, incomplete, ambiguous or not exactly this robot's segments."""
         specs = self.request_clearance_specs()
-        if DOCK_SEGMENT not in status or not specs or set(specs) != set(SEGMENTS):
-            return set()
+        if not specs or set(specs) != set(SEGMENTS):
+            return None
         owner = {}
         for seg, spec in specs.items():
             if not isinstance(spec, dict) or spec.get("complete") is not True or not isinstance(spec.get("rooms"), list) or not spec["rooms"]:
-                return set()
+                return None
             for room in spec["rooms"]:
                 if not isinstance(room, str) or room in owner:
-                    return set()
+                    return None
                 owner[room] = seg
-        openings = set()
+        openings = {}
         for seg, spec in specs.items():
             if not isinstance(spec.get("passages"), list):
-                return set()
+                return None
             for passage in spec["passages"]:
                 if not isinstance(passage, dict) or not isinstance(passage.get("room"), str):
-                    return set()
+                    return None
                 dest = passage.get("room")
                 if dest not in owner:
                     continue  # Stairs and other spaces outside the robot map.
                 if not isinstance(passage.get("openings"), list):
-                    return set()
+                    return None
                 for opening in passage["openings"]:
                     if not isinstance(opening, dict):
                         continue
@@ -1482,30 +1540,147 @@ class Pilot:
                         origin = spec["rooms"][0]
                     if isinstance(origin, str) and owner.get(origin) == seg and "contact" in opening and (
                             opening["contact"] is None or isinstance(opening["contact"], str)):
-                        openings.add((origin, dest, opening["contact"]))
+                        healthy = opening.get("healthy") if isinstance(opening.get("healthy"), str) else None
+                        openings[(origin, dest, opening["contact"])] = healthy
+        edges = {seg: {} for seg in specs}
+        for (origin, dest, contact), healthy in openings.items():
+            if (dest, origin, contact) in openings and owner[origin] != owner[dest]:
+                healthy = healthy or openings[(dest, origin, contact)]
+                edges[owner[origin]].setdefault(owner[dest], []).append((origin, dest, contact, healthy))
+        return edges
 
-        neighbours = {seg: set() for seg in specs}
-        contacts = {}
-        for origin, dest, contact in openings:
-            if (dest, origin, contact) not in openings:
-                continue
-            if contact is not None:
-                if contact not in contacts:
-                    contacts[contact] = self.get(contact).get("state") == "on"
-                if not contacts[contact]:
+    def passage_state(self, origin, dest, contact, healthy, evidence):
+        """"open" (no door, or its contact reads open), "closed" (positively shut: the contact reads closed AND the
+        people tracker trusts that closure for exactly these two rooms, or, where the tracker reports no door evidence,
+        the opening's own health sensor is on), else "unknown": a door that might be open is still a way through."""
+        if contact is None:
+            return "open"
+        state = self.get(contact).get("state")
+        if state == "on":
+            return "open"
+        if state != "off":
+            return "unknown"
+        if isinstance(evidence, dict):
+            seen = evidence.get(contact)
+            trusted = isinstance(seen, dict) and seen.get("trusted_closed") is True and seen.get("state") == "off" \
+                and set(seen.get("rooms") or []) == {origin, dest}
+            return "closed" if trusted and (not healthy or self.get(healthy).get("state") == "on") else "unknown"
+        return "closed" if healthy and self.get(healthy).get("state") == "on" else "unknown"
+
+    def routes_from(self, start, barriers, start_counts=True):
+        """Every simple way the robot could take from `start` (its dock, or a room it is cleaning), per segment.
+
+        The robot plans its own way through the floor, so a destination is safe only when no possible way to it crosses
+        a barrier room and at least one way runs through passages known to be open. Only a positively shut door removes
+        a way; an untidy dead end that no way runs through does not matter. The start counts as crossed (the dock's room
+        too: no exemption) unless start_counts is False (a room the robot is already cleaning).
+
+        Returns {segment: None if safe, else {"reason", "blockers"}} with reason
+          dirty_path_unavoidable  every possible way crosses a barrier: tidying (or clearing) them is the only fix
+          unsteerable_route_risk  a clean way exists, but the robot could choose another one that crosses a barrier
+        Each blocker is a barrier some possible way crosses; "unavoidable" marks one that every possible way crosses.
+        All of them must clear before the destination is safe, because the robot chooses its own way.
+          no_passable_route       no barrier is involved; only shut or unconfirmed doors stand in the way
+        or None when there is no usable graph (everything is then held)."""
+        edges = self.route_graph()
+        if edges is None or start not in edges:
+            return None
+        evidence = (self.get(OCC["sensor"]).get("attributes") or {}).get("door_contacts") if OCC.get("sensor") else None
+        cache = {}
+
+        def passage(via):
+            states = []
+            for opening in via:
+                if opening not in cache:
+                    cache[opening] = self.passage_state(*opening, evidence)
+                states.append(cache[opening])
+            return "open" in states, any(x != "closed" for x in states)
+
+        clean_open, clean_possible, crossed, every_way = set(), set(), {}, {}
+        visits = [0]
+
+        def walk(path, held, open_way):
+            seg = path[-1]
+            visits[0] += 1
+            if visits[0] > ROUTE_WALK_LIMIT:
+                raise OverflowError
+            every_way[seg] = set(held) if seg not in every_way else every_way[seg] & held
+            if held:
+                crossed.setdefault(seg, set()).update(held)
+            else:
+                clean_possible.add(seg)
+                if open_way:
+                    clean_open.add(seg)
+            here = held | ({seg} if seg in barriers and (start_counts or seg != start) else set())
+            for nxt, via in edges[seg].items():
+                if nxt in path:
                     continue
-            neighbours[owner[origin]].add(owner[dest])
-        reached = {DOCK_SEGMENT}
-        frontier = [DOCK_SEGMENT]
-        while frontier:
-            seg = frontier.pop()
-            row = status[seg]
-            if row.get("blocked") and not (seg == DOCK_SEGMENT and row.get("block_kind") == "untidy"):
+                is_open, possible = passage(via)
+                if possible:
+                    walk(path + [nxt], here, open_way and is_open)
+
+        try:
+            walk([start], frozenset(), True)
+        except OverflowError:
+            return None
+        out = {}
+        for seg in edges:
+            if seg == start:
+                out[seg] = None
+            elif seg in crossed:
+                out[seg] = {"reason": "unsteerable_route_risk" if seg in clean_possible else "dirty_path_unavoidable",
+                            "blockers": [dict(segment=b, **barriers[b]) | {"kind": barriers[b]["kinds"][0],
+                                                                             "unavoidable": b in every_way[seg]}
+                                         for b in SEGMENTS if b in crossed[seg]]}
+            elif seg in clean_open:
+                out[seg] = None
+            else:
+                out[seg] = {"reason": "no_passable_route", "blockers": []}
+        return out
+
+    def split_unsafe_groups(self, groups):
+        """Rooms sent together are cleaned in the robot's own order, so it also travels between them. Keep them
+        together only when every way between every pair is clean; otherwise each room goes on its own from the dock."""
+        if not DOCK_SEGMENT:
+            return groups
+        status = self.segment_status()
+        barriers = self.route_barriers(status)
+        out = []
+        for group in groups:
+            rooms = group.get("rooms") or []
+            safe = len(rooms) < 2
+            if not safe:
+                safe = True
+                for a in rooms:
+                    routes = self.routes_from(a, barriers, start_counts=False)
+                    if routes is None or any(routes.get(b) is not None for b in rooms if b != a):
+                        safe = False
+                        break
+            if safe:
+                out.append(group)
+            else:
+                out += [dict(group, rooms=[room]) for room in rooms]
+                self.log("group_split", rooms=rooms, why="a way between these rooms crosses a room it must not")
+        return out
+
+    def route_faults(self, status):
+        """Standing floor fault: a proven-tidy destination that a robot cannot reach without crossing an untidy room.
+        Independent of requests, due dates, vacancy, the autopilot switch and the robot's own state."""
+        names = {sp["id"]: sp["name"] for sp in self.g["HOUSE"].get("tidy_spaces") or []}
+        faults = []
+        for seg, row in status.items():
+            route = row.get("route")
+            if row.get("tidy") != "tidy" or not route:
                 continue
-            for dest in neighbours[seg] - reached:
-                reached.add(dest)
-                frontier.append(dest)
-        return reached
+            untidy = [{"segment": b["segment"], "spaces": b["spaces"], "names": [names.get(x, x) for x in b["spaces"]],
+                       "unavoidable": b["unavoidable"]}
+                      for b in route["blockers"] if "untidy" in b["kinds"]]
+            if untidy and route["reason"] in ("dirty_path_unavoidable", "unsteerable_route_risk"):
+                spaces = row.get("spaces") or []
+                faults.append({"segment": seg, "spaces": spaces, "names": [names.get(x, x) for x in spaces],
+                               "dock": DOCK_SEGMENT, "reason": route["reason"], "blockers": untidy,
+                               "why": self.route_text(route)})
+        return faults
 
     def nightly_ref(self, after):
         """The evening this night belongs to: today's `after` time, or yesterday's before the morning end."""
@@ -1710,6 +1885,8 @@ class Pilot:
                      ([{"mode": "vac_and_mop", "rooms": mop}] if mop else [])
         if not whole_floor and not one_at_time and self.smart_now():   # robot chooses vacuum/mop per room, one pass
             groups = [{"mode": "smart_mode", "rooms": list(rooms)}]
+        if not whole_floor:
+            groups = self.split_unsafe_groups(groups)
         self.D.update(phase="running", groups=groups, gi=0, run_started=now, paused_at=0, pauses=[], trouble=None,
                       clean_first=0, clean_last=0, saw_clean=False, docked_since=0, docking_since=0,
                       resume_fallback=False, explore=explore, run_kind=run_kind, applied={}, dispatched=None,
@@ -1744,7 +1921,9 @@ class Pilot:
                 holds[name] = name + ": all monitored entrances are closed"
             elif rule.get("blocked") and rule.get("block_kind") != "untidy":
                 holds[name] = name + ": " + rule["why"]
-            elif name in untidy and (not explore or rule.get("robot_catch")):
+            elif name in untidy and (not explore or UNTIDY_BLOCKS or rule.get("robot_catch")):
+                # a tidiness-check probe may enter an untidy room only on a robot whose untidy rooms don't block;
+                # a probe saved before untidy rooms blocked is held like any other run
                 holds[name] = name + ": marked untidy"
         return holds
 
@@ -2313,6 +2492,11 @@ class Pilot:
                 return tag + "cleaning %s%s%s" % (D.get("cur") or "(room unknown)", togo, self.progress_text(vs))
             if vs == "error" and D.get("explore"):
                 return tag + "the robot reported an error during the tidiness check"
+            if D.get("trouble") and vs in ("error", "idle"):
+                where = D.get("cur") or self.get(ROOM_SENSOR).get("state")
+                where = " in " + where if where not in (None, "", "unknown", "unavailable") else ""
+                return "stopped%s after the robot reported %s: the run ends once it is back on its dock%s" % (
+                    where, D["trouble"], togo.replace(",", "; it had", 1) if togo else "")
             return "run under way: the robot is %s%s" % (vs, togo)
         if ph == "paused":
             p = (D.get("pauses") or [{}])[-1]
@@ -2417,6 +2601,7 @@ class Pilot:
 
     def publish(self, info, vs, room):
         D = self.D
+        status = self.segment_status()
         attrs = {"friendly_name": NAME, "icon": "mdi:robot-vacuum",
                  **({"sealed_off": sorted(self.sealed_segments())} if OCC else {}),
                  "entry_events_connected": entry_edges.online,
@@ -2438,7 +2623,8 @@ class Pilot:
                  "incomplete": {"rooms": D.get("incomplete") or [], "since": D.get("incomplete_since"),
                                 "why": D.get("incomplete_why")},
                  "visits": {k: datetime.fromtimestamp(t).strftime("%a %H:%M") for k, t in D["visits"].items()},
-                 "segments": self.segment_status(), "suction_now": self.tier(), "phase": D["phase"],
+                 "segments": status, "route_faults": self.route_faults(status), "route_dock": DOCK_SEGMENT,
+                 "suction_now": self.tier(), "phase": D["phase"],
                  "last_event": D.get("last_event"), "runs": D["runs"][-5:],
                  "last_run": ("%s: %s" % (datetime.fromtimestamp(D["runs"][-1]["end"]).strftime("%a %H:%M"), D["runs"][-1]["why"])
                               if D["runs"] and D["runs"][-1].get("end") else None),

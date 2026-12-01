@@ -355,33 +355,97 @@ class Upstairs(unittest.TestCase):
         self.assertFalse(row.get("explore"))
         self.assertIn("Study Closet", self.p.room_holds(["Study Closet"], explicit=True))
 
-    def test_alternate_passages_require_an_open_route_without_crossing_a_blocked_room(self):
+    def graph_setup(self):
+        """Hall (the dock) - Bath - Study Closet - Study (door to Hall) - Hall: a ring with one monitored door."""
         self.va.DOCK_SEGMENT = "Hall"
         self.va.TRANSIT = {}
-        specs = {seg: {"complete":True, "rooms":[room], "passages":[]}
+        specs = {seg: {"complete": True, "rooms": [room], "passages": []}
                  for seg, (room,) in self.va.SEG_ROOMS.items()}
         self.va.OCC["request_clearance"] = specs
+
         def link(a, b, contact=None):
-            for src, dest in ((a,b),(b,a)):
-                specs[src]["passages"].append({"room":specs[dest]["rooms"][0],
-                    "openings":[{"from_room":specs[src]["rooms"][0], "contact":contact}]})
-        link("Hall","Bath")
-        link("Hall","Study","binary_sensor.study_hall_door")
-        link("Bath","Study Closet")
-        link("Study","Study Closet")
-        self.tidy["hall"] = self.tidy["bath"] = {"state":"untidy"}
+            for src, dest in ((a, b), (b, a)):
+                specs[src]["passages"].append({"room": specs[dest]["rooms"][0],
+                    "openings": [{"from_room": specs[src]["rooms"][0], "contact": contact}]})
+        link("Hall", "Bath")
+        link("Hall", "Study", "binary_sensor.study_hall_door")
+        link("Bath", "Study Closet")
+        link("Study", "Study Closet")
+        link("Hall", "Bedroom")
         self.p.D["incomplete"] = ["Study Closet"]
+        return specs
+
+    def door(self, state, trusted):
+        """The study door's contact, and the people tracker's verdict on that closure."""
+        self.S("binary_sensor.study_hall_door", state)
+        self.H[OCC]["attributes"]["door_contacts"] = {"binary_sensor.study_hall_door": {
+            "rooms": ["hall", "study"], "state": state, "trusted_closed": trusted}}
+
+    def test_a_room_is_held_when_any_way_the_robot_could_take_crosses_an_untidy_room(self):
+        self.graph_setup()
+        self.assertTrue(self.p.segment_status()["Study Closet"]["eligible"])     # both ways clean
+        self.tidy["bath"] = {"state": "untidy"}
+        row = self.p.segment_status()["Study Closet"]
+        self.assertFalse(row["eligible"])                     # a clean way through Study exists, but the robot picks
+        self.assertEqual(row["route"]["reason"], "unsteerable_route_risk")         # its own way: maybe via Bath
+        self.assertEqual([b["segment"] for b in row["route"]["blockers"]], ["Bath"])
+        self.assertIn("Study Closet", self.p.room_holds(["Study Closet"], explicit=True))
+        self.door("off", True)                                # Study's door positively shut: only Bath's way is left
+        self.assertEqual(self.p.segment_status()["Study Closet"]["route"]["reason"], "dirty_path_unavoidable")
+        self.tidy["bath"] = {"state": "tidy"}
         self.assertTrue(self.p.segment_status()["Study Closet"]["eligible"])
-        for position in ("off","unavailable"):
-            self.S("binary_sensor.study_hall_door", position)
-            self.assertIn("Study Closet", self.p.room_holds(["Study Closet"], explicit=True))
-        self.S("binary_sensor.study_hall_door", "on")
-        self.tidy["study"] = {"state":"untidy"}
-        self.assertFalse(self.p.segment_status()["Study Closet"]["eligible"])
-        self.tidy["bath"] = {"state":"tidy"}
-        self.assertTrue(self.p.segment_status()["Study Closet"]["eligible"])
+        self.tidy["study"] = {"state": "untidy"}
+        self.assertTrue(self.p.segment_status()["Study Closet"]["eligible"])     # the untidy room is shut away
+        for state, trusted in (("off", False), ("unavailable", False), ("on", False)):
+            self.door(state, trusted)                         # a closure nobody can vouch for is still a way through
+            self.assertEqual(self.p.segment_status()["Study Closet"]["route"]["reason"], "unsteerable_route_risk")
+        self.tidy["study"] = {"state": "tidy"}
+        self.door("unavailable", False)
+        self.assertTrue(self.p.segment_status()["Study Closet"]["eligible"])     # one known-open way, none dirty
+
+    def test_an_untidy_dock_room_holds_every_room_beyond_it(self):
+        self.graph_setup()
+        self.tidy["hall"] = {"state": "untidy"}
+        st = self.p.segment_status()
+        for seg in ("Bath", "Study", "Study Closet", "Bedroom"):
+            self.assertFalse(st[seg]["eligible"], seg)
+            self.assertEqual(st[seg]["block_kind"], "transit")
+            self.assertEqual(st[seg]["why"], "every way from Hall crosses Hall (marked untidy)")
+        self.assertEqual(st["Hall"]["block_kind"], "untidy")
+        self.assertIsNone(self.run_until_start()[0])
+        self.assertIn("Bath", self.p.room_holds(["Bath"], explicit=True))      # an explicit target can't skip it
+        self.assertFalse(self.p.room_holds(["Hall"], explicit=True))          # the dock room's own explicit clean can
+
+    def test_explicit_readiness_covers_only_its_target_never_a_room_on_the_way(self):
+        self.graph_setup()
+        self.tidy["study_closet"] = {"state": "untidy"}
+        self.assertFalse(self.p.room_holds(["Study Closet"], explicit=True))  # its own untidiness: overridden
+        self.assertTrue(self.p.room_holds(["Study Closet"], explicit=False))
+        self.tidy["bath"] = {"state": "untidy"}
+        self.assertIn("Study Closet", self.p.room_holds(["Study Closet"], explicit=True))
+
+    def test_a_held_tidy_room_is_published_as_a_route_fault_naming_its_untidy_blockers(self):
+        self.graph_setup()
+        self.tidy.update(study_closet={"state": "tidy"}, bath={"state": "untidy"}, bedroom={"state": "tidy"})
+        self.S("input_boolean.bedroom_guest", "on")
+        st = self.p.segment_status()
+        self.assertEqual(self.p.route_faults(st), [{
+            "segment": "Study Closet", "spaces": ["study_closet"], "names": ["Study_Closet"], "dock": "Hall",
+            "reason": "unsteerable_route_risk",
+            "blockers": [{"segment": "Bath", "spaces": ["bath"], "names": ["Bath"], "unavoidable": False}],
+            "why": "the robot could go from Hall through Bath (marked untidy); it can't be kept to the clean way"}])
+        self.tidy["study_closet"] = {"state": "unknown"}                  # not proven tidy: no fault
+        self.assertEqual(self.p.route_faults(self.p.segment_status()), [])
+        self.tick()
+        self.assertEqual(self.posts[-1][2]["route_faults"], [])
+        self.assertEqual(self.posts[-1][2]["route_dock"], "Hall")
+
+    def test_without_a_usable_route_map_every_room_is_held(self):
+        specs = self.graph_setup()
         del specs["Bath"]
-        self.assertFalse(self.p.segment_status()["Study Closet"]["eligible"])
+        st = self.p.segment_status()
+        self.assertFalse(any(row["eligible"] for row in st.values()))
+        self.assertEqual(st["Study Closet"]["why"], "no validated route map from Hall")
 
     def test_confirmed_catch_blocks_exploration_but_an_explicit_target_keeps_its_override(self):
         self.explore_setup()
@@ -1188,7 +1252,15 @@ class Upstairs(unittest.TestCase):
             self.p.D["visits"][seg] = self.now[0]                 # everything freshly cleaned
         self.tidy["bath"] = {"state": "untidy"}
 
-    def test_tidiness_check_explores_an_untidy_room_while_the_kids_are_here(self):
+    def test_no_tidiness_check_probes_a_known_untidy_room_where_untidy_rooms_block(self):
+        self.explore_setup()
+        self.now[0] = datetime(2026, 11, 18, 15, 0).timestamp()
+        self.occ({})                                              # (the tracker's lease, after the jump in time)
+        self.assertIsNone(self.run_until_start()[0])
+        self.assertFalse(self.p.segment_status()["Bath"].get("explore"))
+
+    def test_tidiness_check_explores_an_untidy_room_while_the_kids_are_here_on_a_robot_without_untidy_blocks(self):
+        self.va.UNTIDY_BLOCKS = False
         # "robot exploring area to determine tidiness, with a robot rescue as the fallback robot retrieval mechanism"
         self.explore_setup()
         self.assertIsNone(self.run_until_start()[0])             # a school day: not before 3 pm
