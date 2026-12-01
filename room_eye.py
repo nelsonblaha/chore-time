@@ -456,7 +456,7 @@ class Eye:
             for j in jobs:
                 if (st["board"].get(j) or {}).get("clean_until"):
                     g["append"]({"type": "reopen", "chore": j, "by": "camera", "note": note})
-            if s and not jobs and (st.get("tidy_spaces", {}).get(sid) or {}).get("state") == "tidy":
+            if s and not jobs and (st.get("tidy_spaces", {}).get(sid) or {}).get("vacuum_safe"):
                 g["append"]({"type": "space_tidy", "space": sid, "tidy": False, "by": "camera"})
         g["after_change"]()
 
@@ -492,12 +492,21 @@ class Eye:
                     self.S["pending"][cam] = {"label": label, "ts": e["ts"], "space": sid}
 
     def map_label(self, cam, st):
-        """the map's word for the camera's rooms: "tidy" (all tidy), "untidy" (any untidy) or None (unknown/busy)"""
+        """A camera learns tidy only from adult inspection, never from floor-only vacuum readiness.
+
+        Explicit unsafe evidence can teach an untidy reference.  Expiry and an unconfirmed room fail closed for the
+        robot but are not visual proof of mess, so they produce no camera label.
+        """
         rows = [(st.get("tidy_spaces") or {}).get(sid) or {} for sid in self.cfg["cameras"][cam].get("spaces") or []]
-        states = [r.get("state") for r in rows]
-        if not states or any(x in (None, "unknown", "doing", "waiting", "paused") for x in states):
+        if not rows or any(r.get("workflow_state") or r.get("state") in ("doing", "waiting", "paused") for r in rows):
             return None
-        return "untidy" if "untidy" in states else "tidy"
+        if all((r.get("tidiness") == "adult_inspected") or
+               ("tidiness" not in r and r.get("state") == "tidy") for r in rows):
+            return "tidy"
+        if any((r.get("tidiness") == "vacuum_unsafe" and r.get("tidiness_source") == "unsafe_evidence") or
+               ("tidiness" not in r and r.get("state") == "untidy") for r in rows):
+            return "untidy"
+        return None
 
     def bootstrap(self, cam, st):
         """Trust the map while a camera is new: until it has BOOT pictures of a kind, the map's state labels it."""

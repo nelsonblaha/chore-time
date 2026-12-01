@@ -17,8 +17,8 @@ More robots: each gets its own copy (server loads this module once per house.jso
                   of explicit Clean-when-vacant requests. Invalid graph data falls back to whole-floor vacancy.
   guest_switches  {segment: switch}: skip a room while a guest stays there
   sleep_protection {segment: entity}: hold a room while the sleep guard is on or unavailable
-  untidy_blocks   true: a room marked untidy waits until it's tidy, and the robot never crosses it to reach another
-                  room; no tidiness-check probe goes into a known-untidy room
+  untidy_blocks   true: a vacuum-unsafe room waits until it is at least vacuum-ready, and the robot never crosses it
+                  to reach another room; no tidiness-check probe goes into a vacuum-unsafe room
   segments.<name>.access_through [segment, ...]: rooms that every route from the dock to this segment crosses;
                   if one is blocked, the segment behind it is blocked too.
   dock_segment    optional robot segment where the dock sits. Every route the robot could take from its dock in the
@@ -57,7 +57,7 @@ SEG_ROOMS = {}   # segment -> floor-plan room ids it covers (house.json segments
 SEG_CHORE = {}   # robot segment name -> chore whose passed tidy makes it eligible (others: never automatic)
 DOCK_SEGMENT = None
 TRANSIT = {}     # segment -> robot rooms every route from the dock to it must cross
-ROUTE_KIND_TEXT = {"untidy": "marked untidy", "guest": "a guest is staying there",
+ROUTE_KIND_TEXT = {"untidy": "vacuum unsafe", "guest": "a guest is staying there",
                    "sleep": "protected for sleep", "chore": "a kid's job is in progress there"}
 ROUTE_WALK_LIMIT = 200000   # simple routes explored per check; past this the map is treated as unusable (held)
 MOP = set()      # segments that get vacuum + mop; the rest vacuum only
@@ -69,8 +69,22 @@ OCC = {}         # presence-tracker floor vacancy instead of motion sensors (vac
 TV_IDS = None    # TVs that count as "someone here" (None = every TV; [] = none, e.g. a floor without TVs)
 SLEEP_PROTECTION = {}
 GUESTS = {}      # segment -> a "guest staying here" switch: skip that room while it's on
-UNTIDY_BLOCKS = False   # a room marked untidy (tidy_spaces) is never vacuumed until it's tidy again
+UNTIDY_BLOCKS = False   # a vacuum-unsafe tidy_space is never entered until explicitly made vacuum-ready
 SMART = None     # "always" | "day": the robot's own automatic mode (it picks vacuum/mop per room); night keeps quiet tiers
+
+TIDINESS_RANK = {"vacuum_unsafe": 0, "vacuum_ready": 1, "adult_inspected": 2}
+
+
+def room_tidiness(row):
+    """Canonical ordered level, with a read-only bridge for pre-migration fixtures/clients."""
+    level = row.get("tidiness")
+    if level in TIDINESS_RANK:
+        return level
+    return "adult_inspected" if row.get("state") == "tidy" else "vacuum_unsafe"
+
+
+def room_vacuum_safe(row):
+    return TIDINESS_RANK[room_tidiness(row)] >= TIDINESS_RANK["vacuum_ready"]
 
 
 def known_setting(v):
@@ -127,7 +141,7 @@ def configure(v):
     OCC, TV_IDS, GUESTS = dict(v.get("occupancy") or {}), v.get("tvs"), dict(v.get("guest_switches") or {})
     global FLOOR, BACKOFF, PIN_MAP, EXPLORE, PROGRESS, CLEAN_TIME
     PROGRESS, CLEAN_TIME = v.get("progress"), v.get("clean_time")   # the robot's own % done and seconds this clean
-    # tidiness check: while the kids are here (and tomorrow too), now and then the robot explores a room marked untidy
+    # tidiness check: while the kids are here (and tomorrow too), now and then the robot explores a vacuum-unsafe room
     # to find out how untidy it really is; if it gets stuck, that's the proof, and the kids rescue it (a rescue job)
     EXPLORE = v.get("explore") or {}
     PIN_MAP = bool(v.get("pin_map"))   # put the robot back on map_name whenever it sits docked on another map
@@ -673,13 +687,14 @@ class Pilot:
                 for seg in (seal.get("segments") or [])}
 
     def untidy_segments(self):
+        """Compatibility name: robot segments containing any vacuum-unsafe floor-plan space."""
         st = self.g["derive"]()
         tidy = st.get("tidy_spaces") or {}
         out = set()
         for seg, rooms in SEG_ROOMS.items():
             for space in self.g["HOUSE"].get("tidy_spaces") or []:
                 mapped = set(space.get("map_rooms") or [space["id"]])
-                if mapped & set(rooms) and (tidy.get(space["id"]) or {}).get("state") == "untidy":
+                if mapped & set(rooms) and not room_vacuum_safe(tidy.get(space["id"]) or {}):
                     out.add(seg)
         return out
 
@@ -710,7 +725,7 @@ class Pilot:
             elif seg in blocked_other:
                 skipped.append(seg + " (" + why + ")")
             elif seg in untidy:
-                skipped.append(seg + " (untidy)")
+                skipped.append(seg + " (vacuum unsafe)")
             else:
                 rooms.append(seg)
         return rooms, False, skipped
@@ -1367,12 +1382,17 @@ class Pilot:
             every = float(sch.get("every_h", EVERY_H)) * 3600
             d["next_due"] = last + every if last else now
             mapped = [sp for sp in all_spaces if set(sp.get("map_rooms") or [sp["id"]]) & set(rooms)]
-            untidy = [sp["name"] for sp in mapped if (tidy.get(sp["id"]) or {}).get("state") == "untidy"]
-            messy = untidy if UNTIDY_BLOCKS else []
-            states = [(tidy.get(sp["id"]) or {}).get("state") for sp in mapped]
+            unsafe_rows = [sp for sp in mapped if not room_vacuum_safe(tidy.get(sp["id"]) or {})]
+            unsafe = [sp["name"] for sp in unsafe_rows]
+            messy = unsafe if UNTIDY_BLOCKS else []
+            levels = [room_tidiness(tidy.get(sp["id"]) or {}) for sp in mapped]
+            rank = min((TIDINESS_RANK[level] for level in levels), default=0)
+            level = next(name for name, value in TIDINESS_RANK.items() if value == rank)
             d["spaces"] = [sp["id"] for sp in mapped]
-            d["untidy_spaces"] = [sp["id"] for sp in mapped if (tidy.get(sp["id"]) or {}).get("state") == "untidy"]
-            d["tidy"] = "untidy" if untidy else ("tidy" if states and all(x == "tidy" for x in states) else "unknown")
+            d["unsafe_spaces"] = [sp["id"] for sp in unsafe_rows]
+            d["untidy_spaces"] = list(d["unsafe_spaces"])  # compatibility for the HA floor-fault card
+            d.update(tidiness=level, tidiness_rank=rank, vacuum_safe=bool(mapped) and rank >= 1)
+            d["tidy"] = "untidy" if unsafe else ("tidy" if mapped else "unknown")  # compatibility
             caught = any((tidy.get(sp["id"]) or {}).get("robot_catch_at") for sp in all_spaces
                          if set(sp.get("map_rooms") or [sp["id"]]) & set(rooms))
             if any(c in busy for c in cids) or any(x.get("pending_by") for x in xs):
@@ -1389,7 +1409,8 @@ class Pilot:
                 d["blocked"] = True
             elif messy:
                 d["block_kind"] = "untidy"
-                d["why"] = "marked untidy (%s): tidy it first" % ", ".join(messy)
+                d["tidiness_block"] = "vacuum_unsafe"
+                d["why"] = "vacuum unsafe (%s): clear the floor first" % ", ".join(messy)
                 d["blocked"] = True
             elif seg in incomplete:
                 d["eligible"], d["why"] = True, "unfinished from an interrupted run"
@@ -1417,7 +1438,7 @@ class Pilot:
                     d["why"] += " · may run while occupied elsewhere after 20 clear minutes"
                 else:
                     d["why"] += " · goes next time the floor is empty 20 min"
-            elif EXPLORE and not UNTIDY_BLOCKS and untidy and not caught and not d["blocked"]:
+            elif EXPLORE and not UNTIDY_BLOCKS and unsafe and not caught and not d["blocked"]:
                 # a tidiness-check probe drives into a room known to be untidy: never where untidy rooms block
                 d["explore"] = True   # untidy, and not held back for any other reason
                 d["why"] += " · the robot may explore it to check tidiness while the kids are home"
@@ -1439,7 +1460,7 @@ class Pilot:
                 root = source.get("transit_root") or blocker
                 kind = source.get("transit_block_kind") or source.get("block_kind")
                 detail = {
-                    "untidy": "is marked untidy",
+                    "untidy": "is vacuum unsafe",
                     "guest": "has a guest staying there",
                     "sleep": "is protected for sleep",
                     "chore": "has a kid's job in progress or waiting for a check",
@@ -1492,7 +1513,7 @@ class Pilot:
             bits = []
             if b["spaces"]:
                 tiles = [names.get(x, x) for x in b["spaces"]]
-                bits.append(("%s marked untidy" % " and ".join(tiles)) if tiles != [b["segment"]] else "marked untidy")
+                bits.append(("%s vacuum unsafe" % " and ".join(tiles)) if tiles != [b["segment"]] else "vacuum unsafe")
             bits += [ROUTE_KIND_TEXT[k] for k in b["kinds"] if k != "untidy"]
             named.append("%s (%s)" % (b["segment"], "; ".join(bits)))
         if reason == "unsteerable_route_risk":
@@ -1664,13 +1685,13 @@ class Pilot:
         return out
 
     def route_faults(self, status):
-        """Standing floor fault: a proven-tidy destination that a robot cannot reach without crossing an untidy room.
+        """Standing floor fault: a vacuum-safe destination unreachable without crossing a vacuum-unsafe room.
         Independent of requests, due dates, vacancy, the autopilot switch and the robot's own state."""
         names = {sp["id"]: sp["name"] for sp in self.g["HOUSE"].get("tidy_spaces") or []}
         faults = []
         for seg, row in status.items():
             route = row.get("route")
-            if row.get("tidy") != "tidy" or not route:
+            if not row.get("vacuum_safe") or not route:
                 continue
             untidy = [{"segment": b["segment"], "spaces": b["spaces"], "names": [names.get(x, x) for x in b["spaces"]],
                        "unavoidable": b["unavoidable"]}
@@ -1924,7 +1945,7 @@ class Pilot:
             elif name in untidy and (not explore or UNTIDY_BLOCKS or rule.get("robot_catch")):
                 # a tidiness-check probe may enter an untidy room only on a robot whose untidy rooms don't block;
                 # a probe saved before untidy rooms blocked is held like any other run
-                holds[name] = name + ": marked untidy"
+                holds[name] = name + ": vacuum unsafe"
         return holds
 
     def manual_wait(self, vs, incl, now):

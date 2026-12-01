@@ -74,6 +74,7 @@ class VacuumButtonApiTest(unittest.TestCase):
                 self.assertEqual(code, 200)
         after = self.app.s.derive()
         self.assertEqual(after["tidy_spaces"]["left"]["state"], "tidy")
+        self.assertEqual(after["tidy_spaces"]["left"]["tidiness"], "vacuum_ready")
         for other in ("right", "other", "hall"):
             self.assertEqual(after["tidy_spaces"][other], before["tidy_spaces"][other])
         for key in ("balance", "board"):
@@ -99,6 +100,8 @@ class VacuumButtonApiTest(unittest.TestCase):
             self.assertEqual((code, result["action"]), (200, "queued_when_vacant"))
         rows = self.app.s.derive()["tidy_spaces"]
         self.assertEqual({k for k, row in rows.items() if row["state"] == "tidy"}, {"left", "right", "hall"})
+        self.assertEqual({k for k, row in rows.items() if row["tidiness"] == "vacuum_ready"},
+                         {"left", "right", "hall"})
         self.assertEqual(len(self.app.s.read_events()), 1)
         self.app.s.append({"type": "reopen", "chore": "kitchen", "by": "jordan"})
         events = self.app.s.read_events()
@@ -107,6 +110,16 @@ class VacuumButtonApiTest(unittest.TestCase):
         fixture.tick()
         self.assertEqual(self.app.s.read_events(), events)
         self.assertEqual(self.app.s.derive()["tidy_spaces"]["left"]["state"], "untidy")
+
+    def test_vacuum_ready_never_demotes_a_current_adult_inspection(self):
+        self.room_planner("upstairs")
+        self.assertEqual(self.app.post("/api/space_tidy", {"space": "left", "tidy": True,
+                                                           "by": "jordan"})[0], 200)
+        body = {"floor": "upstairs", "gesture": "map_vacant_on", "rooms": ["Bath"],
+                "request_id": "after-inspection", "map_room": "left"}
+        self.assertEqual(self.post(body, self.token)[0], 200)
+        row = self.app.s.derive()["tidy_spaces"]["left"]
+        self.assertEqual((row["tidiness"], row["tidiness_rank"]), ("adult_inspected", 2))
 
     def test_internal_contract_routes_to_the_floor_planner(self):
         body = {"floor": "upstairs", "gesture": "map_now_off", "rooms": ["Office"],

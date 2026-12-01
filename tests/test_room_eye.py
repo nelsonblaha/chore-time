@@ -121,6 +121,15 @@ class RoomEyeLive(Case):
         self.assertIn("camera", b["note"])
         self.assertEqual(len(self.eye.open_queue()), 1)           # the spot waits for a grown-up's label
 
+    def test_vacuum_ready_is_not_a_visual_tidy_reference(self):
+        self.s.append({"type": "vacuum_ready", "spaces": ["kitchen_space"], "floor": "downstairs",
+                       "request_id": "button"})
+        st = self.app.state()
+        self.assertEqual(st["tidy_spaces"]["kitchen_space"]["tidiness"], "vacuum_ready")
+        self.assertIsNone(self.eye.map_label("cam1", st))
+        self.app.pass_report("zoe", "kitchen", points=4)
+        self.assertEqual(self.eye.map_label("cam1", self.app.state()), "tidy")
+
     def test_not_a_hazard_label_is_ignored_from_then_on(self):
         self.teach_tidy()
         mess = picture(light=5, mess=[(320, 300, 90, 60)], seed=12)

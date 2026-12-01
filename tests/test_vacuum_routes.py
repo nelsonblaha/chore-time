@@ -157,7 +157,7 @@ class Routes(unittest.TestCase):
         for seg in EVERYWHERE[1:]:
             self.assertEqual(st[seg]["route"]["reason"], "dirty_path_unavoidable", seg)
             self.assertFalse(st[seg]["eligible"])
-        self.assertEqual(st["Great"]["why"], "every way from Back Hall crosses Back Hall (marked untidy)")
+        self.assertEqual(st["Great"]["why"], "every way from Back Hall crosses Back Hall (vacuum unsafe)")
         self.assertIn("Great", self.p.room_holds(["Great"], explicit=True))
         self.assertFalse(self.p.room_holds(["Back Hall"], explicit=True))      # its own explicit clean still can
         self.tidy["back_hall"] = {"state": "tidy"}
@@ -171,7 +171,7 @@ class Routes(unittest.TestCase):
         self.assertEqual(sorted(launch["rooms"]), ["Back Hall", "Corridor", "Dining", "Kitchen"])
         row = self.st()["Great"]
         self.assertEqual(row["route"]["reason"], "unsteerable_route_risk")
-        self.assertEqual(row["why"], "the robot could go from Back Hall through Family (marked untidy); "
+        self.assertEqual(row["why"], "the robot could go from Back Hall through Family (vacuum unsafe); "
                                      "it can't be kept to the clean way")
 
     def test_an_untidy_dead_end_no_way_runs_through_does_not_matter(self):
@@ -197,7 +197,7 @@ class Routes(unittest.TestCase):
             "segment": "Great", "spaces": ["great"], "names": ["Great"], "dock": "Back Hall",
             "reason": "unsteerable_route_risk",
             "blockers": [{"segment": "Family", "spaces": ["family"], "names": ["Family"], "unavoidable": False}],
-            "why": "the robot could go from Back Hall through Family (marked untidy); it can't be kept to the clean way"})
+            "why": "the robot could go from Back Hall through Family (vacuum unsafe); it can't be kept to the clean way"})
         self.tidy["family"] = {"state": "tidy"}                                # clears as soon as that changes
         self.tick()
         self.assertEqual(self.posts[-1][2]["route_faults"], [])
@@ -223,7 +223,7 @@ class Routes(unittest.TestCase):
         self.assertEqual(st["Kitchen"]["tidy"], "untidy")                      # covers every tile in it
         f = self.faults()
         self.assertEqual(f["Dining"]["blockers"], [{"segment": "Kitchen", "spaces": ["breakfast"], "names": ["Breakfast"], "unavoidable": True}])
-        self.assertEqual(f["Dining"]["why"], "every way from Back Hall crosses Kitchen (Breakfast marked untidy)")
+        self.assertEqual(f["Dining"]["why"], "every way from Back Hall crosses Kitchen (Breakfast vacuum unsafe)")
 
     def test_blockers_say_which_rooms_every_way_crosses_and_which_only_some_ways_do(self):
         self.untidy("back_hall", "family", "dining")
@@ -233,8 +233,8 @@ class Routes(unittest.TestCase):
         self.assertEqual(f["reason"], "dirty_path_unavoidable")
         self.assertEqual([(b["segment"], b["unavoidable"]) for b in f["blockers"]],
                          [("Dining", False), ("Corridor", True), ("Family", False)])
-        self.assertEqual(f["why"], "every way from Back Hall crosses Corridor (Hall A marked untidy); other ways also "
-                                   "cross Dining (marked untidy), Family (marked untidy)")
+        self.assertEqual(f["why"], "every way from Back Hall crosses Corridor (Hall A vacuum unsafe); other ways also "
+                                   "cross Dining (vacuum unsafe), Family (vacuum unsafe)")
         self.tidy.update(hall_a={"state": "tidy"}, dining={"state": "tidy"})
         f = self.faults()["Great"]                            # the corridor way is clean; Family's is not
         self.assertEqual(f["reason"], "unsteerable_route_risk")
@@ -355,7 +355,7 @@ class Routes(unittest.TestCase):
             {"mode": "smart_mode", "rooms": ["Kitchen"]}, {"mode": "smart_mode", "rooms": ["Den"]}])
         self.S("vacuum.dn", "docked")
         self.assertNotIn("script.vacuum_clean_rooms", [svc for svc, _ in self.tick(301)])
-        self.assertIn("next group waiting: Den: marked untidy", self.posts[-1][2]["why"])
+        self.assertIn("next group waiting: Den: vacuum unsafe", self.posts[-1][2]["why"])
         self.va.UNTIDY_BLOCKS = False                         # a robot whose untidy rooms don't block may still probe
         self.assertFalse(self.p.room_holds(["Den"], explicit=False, explore=True))
 
@@ -364,7 +364,7 @@ class Routes(unittest.TestCase):
         rooms, whole_floor, skipped = self.p.long_selection()
         self.assertFalse(whole_floor)
         self.assertEqual(sorted(rooms), ["Back Hall", "Corridor", "Dining", "Kitchen"])
-        self.assertIn("Great (the robot could go from Back Hall through Family (marked untidy); "
+        self.assertIn("Great (the robot could go from Back Hall through Family (vacuum unsafe); "
                       "it can't be kept to the clean way)", skipped)
 
     # --- a stuck robot ---------------------------------------------------------------------------------------------

@@ -59,7 +59,7 @@ class Upstairs(unittest.TestCase):
         self.va.configure(copy.deepcopy(UP))
         self.now = [datetime(2026, 11, 18, 10, 0).timestamp()]
         self.va.time = type("T", (), {"time": staticmethod(lambda: self.now[0]), "sleep": staticmethod(lambda s: None)})
-        self.H, self.calls, self.tidy, self.posts = {}, [], {}, []
+        self.H, self.calls, self.tidy, self.posts = {}, [], {r: {"state": "tidy"} for r in ROOMS}, []
         for e, v in (("vacuum.up", "docked"), ("sensor.up_room", "Hall"), ("binary_sensor.up_cleaning", "off"),
                      ("sensor.up_battery", "100"), ("sensor.up_error", "none"), ("select.up_mode", "vacuum"),
                      ("input_boolean.up_autopilot", "on"), ("input_boolean.bedroom_guest", "off"),
@@ -318,7 +318,7 @@ class Upstairs(unittest.TestCase):
         self.assertEqual(sorted(launch["rooms"]), ["Hall", "Study", "Study Closet"])
         st = self.p.segment_status()
         self.assertEqual(st["Bedroom"]["why"], "a guest is staying here")
-        self.assertIn("marked untidy", st["Bath"]["why"])
+        self.assertIn("vacuum unsafe", st["Bath"]["why"])
 
     def test_room_behind_an_untidy_room_is_blocked_even_when_incomplete(self):
         self.tidy["study"] = {"state": "untidy"}
@@ -329,7 +329,7 @@ class Upstairs(unittest.TestCase):
         st = self.p.segment_status()
         self.assertEqual(st["Study Closet"]["block_kind"], "transit")
         self.assertEqual(st["Study Closet"]["blocked_by"], "Study")
-        self.assertEqual(st["Study Closet"]["why"], "behind Study, which is marked untidy")
+        self.assertEqual(st["Study Closet"]["why"], "behind Study, which is vacuum unsafe")
         self.assertFalse(st["Study Closet"]["eligible"])
 
     def test_room_behind_a_guest_room_inherits_the_guest_block(self):
@@ -410,7 +410,7 @@ class Upstairs(unittest.TestCase):
         for seg in ("Bath", "Study", "Study Closet", "Bedroom"):
             self.assertFalse(st[seg]["eligible"], seg)
             self.assertEqual(st[seg]["block_kind"], "transit")
-            self.assertEqual(st[seg]["why"], "every way from Hall crosses Hall (marked untidy)")
+            self.assertEqual(st[seg]["why"], "every way from Hall crosses Hall (vacuum unsafe)")
         self.assertEqual(st["Hall"]["block_kind"], "untidy")
         self.assertIsNone(self.run_until_start()[0])
         self.assertIn("Bath", self.p.room_holds(["Bath"], explicit=True))      # an explicit target can't skip it
@@ -429,15 +429,20 @@ class Upstairs(unittest.TestCase):
         self.tidy.update(study_closet={"state": "tidy"}, bath={"state": "untidy"}, bedroom={"state": "tidy"})
         self.S("input_boolean.bedroom_guest", "on")
         st = self.p.segment_status()
-        self.assertEqual(self.p.route_faults(st), [{
-            "segment": "Study Closet", "spaces": ["study_closet"], "names": ["Study_Closet"], "dock": "Hall",
-            "reason": "unsteerable_route_risk",
-            "blockers": [{"segment": "Bath", "spaces": ["bath"], "names": ["Bath"], "unavoidable": False}],
-            "why": "the robot could go from Hall through Bath (marked untidy); it can't be kept to the clean way"}])
-        self.tidy["study_closet"] = {"state": "unknown"}                  # not proven tidy: no fault
-        self.assertEqual(self.p.route_faults(self.p.segment_status()), [])
+        faults = self.p.route_faults(st)
+        self.assertEqual([row["segment"] for row in faults], ["Study", "Study Closet"])
+        for row, spaces, names in zip(faults, [["study"], ["study_closet"]], [["Study"], ["Study_Closet"]]):
+            self.assertEqual(row, {
+                "segment": row["segment"], "spaces": spaces, "names": names, "dock": "Hall",
+                "reason": "unsteerable_route_risk",
+                "blockers": [{"segment": "Bath", "spaces": ["bath"], "names": ["Bath"], "unavoidable": False}],
+                "why": "the robot could go from Hall through Bath (vacuum unsafe); it can't be kept to the clean way"})
+        self.tidy["study_closet"] = {"state": "unknown"}  # legacy unknown maps to the sole fail-safe level
+        remaining = self.p.route_faults(self.p.segment_status())
+        self.assertEqual([row["segment"] for row in remaining], ["Study"])
+        self.assertEqual([b["segment"] for b in remaining[0]["blockers"]], ["Bath", "Study Closet"])
         self.tick()
-        self.assertEqual(self.posts[-1][2]["route_faults"], [])
+        self.assertEqual([row["segment"] for row in self.posts[-1][2]["route_faults"]], ["Study"])
         self.assertEqual(self.posts[-1][2]["route_dock"], "Hall")
 
     def test_without_a_usable_route_map_every_room_is_held(self):
@@ -973,7 +978,7 @@ class Upstairs(unittest.TestCase):
         result = self.clean_now("long", [], "whole-1")
         self.assertTrue(result["ok"])
         self.assertEqual(result["rooms"], ["Hall", "Study", "Study Closet"])
-        self.assertIn("Bath (untidy)", result["why"])
+        self.assertIn("Bath (vacuum unsafe)", result["why"])
         self.assertIn("Bedroom", result["why"])
         calls = self.tick()
         launch = next(d for svc, d in calls if svc == "script.vacuum_clean_rooms")
