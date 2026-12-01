@@ -20,6 +20,8 @@ More robots: each gets its own copy (server loads this module once per house.jso
   untidy_blocks   true: a room marked untidy waits until it's tidy
   segments.<name>.access_through [segment, ...]: rooms that every route from the dock to this segment crosses;
                   if one is blocked, the segment behind it is blocked too. Do not list the dock/hub segment.
+  dock_segment    optional robot segment where the dock sits. Check alternate paths in the validated
+                  passage graph, crossing only mapped, accessible segments and open monitored passages.
   smart_mode      "always" | "day": the robot's own automatic mode (it picks vacuum or mop per room)
   tvs             which TVs count as someone here ([] = none on this floor)
 """
@@ -48,6 +50,7 @@ EXPLORE = {}
 SEGMENTS = []
 SEG_ROOMS = {}   # segment -> floor-plan room ids it covers (house.json segments.<seg>.rooms)
 SEG_CHORE = {}   # robot segment name -> chore whose passed tidy makes it eligible (others: never automatic)
+DOCK_SEGMENT = None
 TRANSIT = {}     # segment -> robot rooms every route from the dock to it must cross
 MOP = set()      # segments that get vacuum + mop; the rest vacuum only
 SENSORS = {}     # person-evidence sensor -> the segment it sits in (the robot trips its own room's sensors)
@@ -69,7 +72,7 @@ def known_setting(v):
 def configure(v):
     """v = house.json "vacuum" section."""
     global VAC, ROOM_SENSOR, STATUS, BATTERY, ERROR, IN_CLEAN, MODE_SEL, ENABLE, ACTIVE, UPSTAIRS, CLEAN_SCRIPT, MAP_FLAG
-    global SEG_CHORE, TRANSIT, MOP, SENSORS
+    global SEG_CHORE, TRANSIT, DOCK_SEGMENT, MOP, SENSORS
     VAC, ROOM_SENSOR, STATUS = v["vacuum"], v["room_sensor"], v.get("status")
     BATTERY, ERROR, IN_CLEAN, MODE_SEL = v.get("battery"), v.get("error"), v["cleaning"], v["mode_select"]
     ENABLE, ACTIVE = v["enable"], v["active"]
@@ -85,6 +88,7 @@ def configure(v):
     SEGMENTS = list(v.get("segments") or {})   # every robot room gets the every_h goal
     global SEG_ROOMS
     SEG_ROOMS = {seg: list(x["rooms"]) for seg, x in (v.get("segments") or {}).items() if x.get("rooms")}
+    DOCK_SEGMENT = v.get("dock_segment")
     TRANSIT = {seg: list(x.get("access_through") or []) for seg, x in (v.get("segments") or {}).items()
                if x.get("access_through")}
     MOP = {seg for seg, x in (v.get("segments") or {}).items() if x.get("mop")}
@@ -508,7 +512,7 @@ class Pilot:
                 return {"allowed": False, "quiet_s": 0,
                         "why": "%s passage topology is missing or unvalidated" % seg}
             needed.append(seg)
-            for route in spec.get("route_segments") or []:
+            for route in list(spec.get("route_segments") or []) + TRANSIT.get(seg, []):
                 if route not in needed:
                     needed.append(route)
                     routes.add(route)
@@ -1356,6 +1360,8 @@ class Pilot:
             untidy = [sp["name"] for sp in all_spaces if set(sp.get("map_rooms") or [sp["id"]]) & set(rooms)
                       and (tidy.get(sp["id"]) or {}).get("state") == "untidy"]
             messy = untidy if UNTIDY_BLOCKS else []
+            caught = any((tidy.get(sp["id"]) or {}).get("robot_catch_at") for sp in all_spaces
+                         if set(sp.get("map_rooms") or [sp["id"]]) & set(rooms))
             if any(c in busy for c in cids) or any(x.get("pending_by") for x in xs):
                 d["block_kind"] = "chore"
                 d["why"] = "a kid's job here is in progress or waiting for a check"
@@ -1391,12 +1397,14 @@ class Pilot:
                 d["why"] = "next due in %s" % (("%dh" % (left // 3600)) if left >= 3600 else ("%dm" % (left // 60)))
                 if sch.get("nightly_after"):
                     d["why"] += "; nightly after " + sch["nightly_after"] + (" if dinner was eaten here" if sch.get("needs_dinner") else "")
+            if caught:
+                d["robot_catch"] = True
             if d["eligible"]:
                 if seg in requests and (d.get("request_clearance") or {}).get("allowed"):
                     d["why"] += " · may run while occupied elsewhere after 20 clear minutes"
                 else:
                     d["why"] += " · goes next time the floor is empty 20 min"
-            elif EXPLORE and untidy and (not d["blocked"] or messy and d["why"].startswith("marked untidy")):
+            elif EXPLORE and untidy and not caught and (not d["blocked"] or messy and d["why"].startswith("marked untidy")):
                 d["explore"] = True   # untidy, and not held back for any other reason
                 d["why"] += " · the robot may explore it to check tidiness while the kids are home"
             out[seg] = d
@@ -1408,7 +1416,7 @@ class Pilot:
         for _ in range(len(out)):
             changed = False
             for seg, through in TRANSIT.items():
-                if seg not in out or out[seg].get("blocked"):
+                if seg not in out or out[seg].get("block_kind") not in (None, "untidy"):
                     continue
                 blocker = next((name for name in through if (out.get(name) or {}).get("blocked")), None)
                 if not blocker:
@@ -1430,7 +1438,72 @@ class Pilot:
                 changed = True
             if not changed:
                 break
+        if DOCK_SEGMENT:
+            reachable = self.reachable_from_dock(out)
+            for seg, row in out.items():
+                if seg not in reachable and row.get("block_kind") in (None, "untidy"):
+                    row.update(eligible=False, blocked=True, block_kind="transit",
+                               why="no open, passable route from " + DOCK_SEGMENT)
+                    row.pop("explore", None)
         return out
+
+    def reachable_from_dock(self, status):
+        """Include destinations at the edge of a clear route, but never cross a blocked room."""
+        specs = self.request_clearance_specs()
+        if DOCK_SEGMENT not in status or not specs or set(specs) != set(SEGMENTS):
+            return set()
+        owner = {}
+        for seg, spec in specs.items():
+            if not isinstance(spec, dict) or spec.get("complete") is not True or not isinstance(spec.get("rooms"), list) or not spec["rooms"]:
+                return set()
+            for room in spec["rooms"]:
+                if not isinstance(room, str) or room in owner:
+                    return set()
+                owner[room] = seg
+        openings = set()
+        for seg, spec in specs.items():
+            if not isinstance(spec.get("passages"), list):
+                return set()
+            for passage in spec["passages"]:
+                if not isinstance(passage, dict) or not isinstance(passage.get("room"), str):
+                    return set()
+                dest = passage.get("room")
+                if dest not in owner:
+                    continue  # Stairs and other spaces outside the robot map.
+                if not isinstance(passage.get("openings"), list):
+                    return set()
+                for opening in passage["openings"]:
+                    if not isinstance(opening, dict):
+                        continue
+                    origin = opening.get("from_room")
+                    if origin is None and len(spec["rooms"]) == 1:
+                        origin = spec["rooms"][0]
+                    if isinstance(origin, str) and owner.get(origin) == seg and "contact" in opening and (
+                            opening["contact"] is None or isinstance(opening["contact"], str)):
+                        openings.add((origin, dest, opening["contact"]))
+
+        neighbours = {seg: set() for seg in specs}
+        contacts = {}
+        for origin, dest, contact in openings:
+            if (dest, origin, contact) not in openings:
+                continue
+            if contact is not None:
+                if contact not in contacts:
+                    contacts[contact] = self.get(contact).get("state") == "on"
+                if not contacts[contact]:
+                    continue
+            neighbours[owner[origin]].add(owner[dest])
+        reached = {DOCK_SEGMENT}
+        frontier = [DOCK_SEGMENT]
+        while frontier:
+            seg = frontier.pop()
+            row = status[seg]
+            if row.get("blocked") and not (seg == DOCK_SEGMENT and row.get("block_kind") == "untidy"):
+                continue
+            for dest in neighbours[seg] - reached:
+                reached.add(dest)
+                frontier.append(dest)
+        return reached
 
     def nightly_ref(self, after):
         """The evening this night belongs to: today's `after` time, or yesterday's before the morning end."""
@@ -1655,7 +1728,7 @@ class Pilot:
                  whole_floor=whole_floor, skipped=skipped)
         self.save()
 
-    def room_holds(self, rooms, explicit):
+    def room_holds(self, rooms, explicit, explore=False):
         closed = self.closed_segments()
         status = self.segment_status()
         untidy = set() if explicit else self.untidy_segments()
@@ -1666,7 +1739,7 @@ class Pilot:
                 holds[name] = name + ": all monitored entrances are closed"
             elif rule.get("blocked") and rule.get("block_kind") != "untidy":
                 holds[name] = name + ": " + rule["why"]
-            elif name in untidy:
+            elif name in untidy and (not explore or rule.get("robot_catch")):
                 holds[name] = name + ": marked untidy"
         return holds
 
@@ -1750,7 +1823,7 @@ class Pilot:
         if D.get("explore"):
             rooms = ", ".join(r for g in (D.get("groups") or []) for r in g.get("rooms", []))
             why = "🔍 tidiness check of %s: %s" % (rooms, "the robot made it through (floor passable)" if why == "done" else
-                                                  "the robot got stuck: untidy confirmed, the kids rescue it"
+                                                  "the robot reported an error during the tidiness check"
                                                   if D.get("trouble") == "error" else why)
             D["explore"] = False
         self.restore_settings(self.D.get("saved") or {}, self.D.get("applied") or {})
@@ -1903,6 +1976,17 @@ class Pilot:
         pause_signal = self.requested_presence_pause(now) if request_run else self.presence_pause(
             now, include_path=ph == "running" and vs == "cleaning" and D.get("run_kind") != "manual")
         self.publish_presence_pause(pause_signal, now)
+        if ph in ("paused", "resuming") and (DOCK_SEGMENT or UNTIDY_BLOCKS) and D.get("groups"):
+            group = D["groups"][D["gi"]]
+            manual = next((item for item in D.get("manual_queue", []) if item["id"] == D.get("manual_active")), {})
+            if group["mode"] == "whole_floor":
+                access_hold = None if self.long_selection()[1] else "whole floor no longer accessible"
+            else:
+                holds = self.room_holds(group["rooms"], bool(manual and manual.get("gesture") != "long"),
+                                        explore=D.get("explore"))
+                access_hold = next(iter(holds.values()), None)
+            if access_hold:
+                pause_signal = {"reason": access_hold}
         info = {}
         self.apply_holds(now)
         if ph == "idle":
@@ -2075,12 +2159,14 @@ class Pilot:
         elif ph == "between":       # next group only if downstairs is still empty (a manual FIFO job needs no vacancy)
             manual = next((job for job in D.get("manual_queue", []) if job["id"] == D.get("manual_active")), None)
             next_group = D["groups"][D["gi"] + 1]
-            holds = self.room_holds(next_group["rooms"], explicit=manual.get("gesture") != "long") if manual else {}
+            explicit = bool(manual and manual.get("gesture") != "long")
+            holds = self.room_holds(next_group["rooms"], explicit, explore=D.get("explore")) if (
+                manual or DOCK_SEGMENT or UNTIDY_BLOCKS) else {}
             hold = next(iter(holds.values()), None)
             next_clearance = self.request_clearance(next_group["rooms"], now) if request_run else None
             request_next_ready = bool(next_clearance and next_clearance.get("allowed") and
                                       next_clearance.get("quiet_s", 0) >= BETWEEN_QUIET_S)
-            if hold and manual.get("gesture") == "long":
+            if hold and manual and manual.get("gesture") == "long":
                 D["groups"].pop(D["gi"] + 1)
                 self.log("room_skipped", rooms=next_group["rooms"], why=hold)
                 if D["gi"] + 1 == len(D["groups"]):
@@ -2090,7 +2176,7 @@ class Pilot:
             elif now - D.get("pinned_at", 0) < PIN_SETTLE_S:
                 info["why"] = "letting the robot's map settle"
             elif hold:
-                info["why"] = "manual clean queued: " + hold
+                info["why"] = "next group waiting: " + hold
             elif request_run and not request_next_ready:
                 info["why"] = "requested next room is waiting: " + (next_clearance or {}).get(
                     "why", "room-level clearance unavailable")
@@ -2221,7 +2307,7 @@ class Pilot:
             if vs == "cleaning":
                 return tag + "cleaning %s%s%s" % (D.get("cur") or "(room unknown)", togo, self.progress_text(vs))
             if vs == "error" and D.get("explore"):
-                return tag + "the robot is stuck in %s (untidy confirmed): waiting for the kids to rescue it" % (D.get("cur") or "a room")
+                return tag + "the robot reported an error during the tidiness check"
             return "run under way: the robot is %s%s" % (vs, togo)
         if ph == "paused":
             p = (D.get("pauses") or [{}])[-1]

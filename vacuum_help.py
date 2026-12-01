@@ -216,19 +216,26 @@ def report_verification(cfg, cid, started, read):
     return {"error": robot["name"] + " still says its water needs attention. Check both tanks; this job is still yours."}
 
 
-def untidy_events(spaces, board, space_rows, robot, room_name):
+def untidy_events(spaces, board, space_rows, robot, caught_at):
     """Mark the rooms where the robot got stuck untidy: reopen their jobs that are presumed clean; a room with no
     jobs gets a space_tidy false."""
     evs, seen = [], set()
     note = robot["name"] + " got stuck here"
     for s in spaces:
+        row = space_rows.get(s["id"]) or {}
+        if row.get("last_tidy", 0) > caught_at:
+            continue  # Someone already confirmed this floor after the catch.
         jobs = s.get("chores") or []
         for j in jobs:
-            if j not in seen and (board.get(j) or {}).get("clean_until"):
+            job = board.get(j) or {}
+            if j not in seen and job.get("clean_until") and (job.get("last_clean") or 0) <= caught_at:
                 evs.append({"type": "reopen", "chore": j, "by": "vacuum", "note": note})
             seen.add(j)
-        if not jobs and (space_rows.get(s["id"]) or {}).get("state") == "tidy":
-            evs.append({"type": "space_tidy", "space": s["id"], "tidy": False, "by": "vacuum"})
+        # A catch is evidence even where nobody has rated the floor yet. A room-only
+        # readiness confirmation can also be newer than every underlying chore.
+        if (row.get("robot_catch_at") or 0) < caught_at:
+            evs.append({"type": "space_tidy", "space": s["id"], "tidy": False, "by": "vacuum",
+                        "ts": caught_at, "evidence": {"kind": "robot_rescue", "error": "main_brush_jammed"}})
     return evs
 
 
@@ -337,7 +344,7 @@ class Helper:
                     sp = [s for s in spaces_all if s["id"] in (K.get("spaces") or [])]
                     if kind == "rescue" and not K.get("untidy"):
                         if cur["error"] in TIDY_CREDIT:
-                            for ev in untidy_events(sp, st["board"], st.get("tidy_spaces") or {}, robot, K.get("room")):
+                            for ev in untidy_events(sp, st["board"], st.get("tidy_spaces") or {}, robot, cur["since"]):
                                 g["append"](ev)
                         K["untidy"] = True
                         changed = True

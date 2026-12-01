@@ -346,6 +346,62 @@ class Upstairs(unittest.TestCase):
         self.assertIn("Study", launch["rooms"])
         self.assertIn("Study Closet", launch["rooms"])
 
+    def test_dirty_destination_cannot_override_its_dirty_transit(self):
+        self.explore_setup()
+        self.tidy.update(study={"state":"untidy"}, study_closet={"state":"untidy"})
+        self.p.D["incomplete"] = ["Study Closet"]
+        row = self.p.segment_status()["Study Closet"]
+        self.assertEqual(row["block_kind"], "transit")
+        self.assertFalse(row.get("explore"))
+        self.assertIn("Study Closet", self.p.room_holds(["Study Closet"], explicit=True))
+
+    def test_alternate_passages_require_an_open_route_without_crossing_a_blocked_room(self):
+        self.va.DOCK_SEGMENT = "Hall"
+        self.va.TRANSIT = {}
+        specs = {seg: {"complete":True, "rooms":[room], "passages":[]}
+                 for seg, (room,) in self.va.SEG_ROOMS.items()}
+        self.va.OCC["request_clearance"] = specs
+        def link(a, b, contact=None):
+            for src, dest in ((a,b),(b,a)):
+                specs[src]["passages"].append({"room":specs[dest]["rooms"][0],
+                    "openings":[{"from_room":specs[src]["rooms"][0], "contact":contact}]})
+        link("Hall","Bath")
+        link("Hall","Study","binary_sensor.study_hall_door")
+        link("Bath","Study Closet")
+        link("Study","Study Closet")
+        self.tidy["hall"] = self.tidy["bath"] = {"state":"untidy"}
+        self.p.D["incomplete"] = ["Study Closet"]
+        self.assertTrue(self.p.segment_status()["Study Closet"]["eligible"])
+        for position in ("off","unavailable"):
+            self.S("binary_sensor.study_hall_door", position)
+            self.assertIn("Study Closet", self.p.room_holds(["Study Closet"], explicit=True))
+        self.S("binary_sensor.study_hall_door", "on")
+        self.tidy["study"] = {"state":"untidy"}
+        self.assertFalse(self.p.segment_status()["Study Closet"]["eligible"])
+        self.tidy["bath"] = {"state":"tidy"}
+        self.assertTrue(self.p.segment_status()["Study Closet"]["eligible"])
+        del specs["Bath"]
+        self.assertFalse(self.p.segment_status()["Study Closet"]["eligible"])
+
+    def test_confirmed_catch_blocks_exploration_but_an_explicit_target_keeps_its_override(self):
+        self.explore_setup()
+        self.tidy["bath"] = {"state":"untidy","robot_catch_at":self.now[0]-60}
+        self.assertFalse(self.p.segment_status()["Bath"].get("explore"))
+        self.assertFalse(self.p.room_holds(["Bath"], explicit=True))
+        self.assertTrue(self.p.room_holds(["Bath"], explicit=False, explore=True))
+
+    def test_changed_transit_blocks_later_group_and_paused_retry(self):
+        self.tidy["study"] = {"state":"untidy"}
+        self.p.D.update(phase="between", run_kind="auto", gi=0, between_since=self.now[0],
+                        run_started=self.now[0]-300, groups=[{"mode":"vacuum","rooms":["Bath"]},
+                        {"mode":"smart_mode","rooms":["Study Closet"]}], pauses=[], saved={})
+        self.assertNotIn("script.vacuum_clean_rooms", [svc for svc, _ in self.tick(301)])
+        self.assertEqual(self.p.D["phase"], "between")
+        self.p.D.update(phase="resuming",gi=1,paused_at=self.now[0]-60,resume_at=self.now[0]-40)
+        self.S("vacuum.up","paused")
+        self.assertNotIn("vacuum.send_command",[svc for svc, _ in self.tick()])
+        self.assertEqual(self.p.D["phase"], "paused")
+
     def test_on_another_map_it_still_starts_and_the_clean_script_switches_maps(self):
         # the robot is switched to the right map automatically: the clean script loads map_flag's map first
         self.S("select.up_map", "Map 2")
@@ -1112,11 +1168,11 @@ class Upstairs(unittest.TestCase):
         self.assertTrue(self.posts[-1][2]["why"].startswith("🔍 tidiness check"))
         self.S("vacuum.up", "error")                              # stuck
         self.tick()
-        self.assertIn("untidy confirmed", self.posts[-1][2]["why"])
+        self.assertIn("reported an error", self.posts[-1][2]["why"])
         self.S("vacuum.up", "docked")                             # rescued and home
         for _ in range(4):
             self.tick()
-        self.assertIn("untidy confirmed", self.p.D["runs"][-1]["why"])
+        self.assertIn("reported an error", self.p.D["runs"][-1]["why"])
         self.assertIsNone(self.run_until_start()[0])             # once a day
 
     def test_no_tidiness_check_on_their_last_day_here(self):

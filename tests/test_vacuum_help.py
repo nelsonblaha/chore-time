@@ -53,8 +53,8 @@ class RobotHeroJobs(Case):
         # "if a vacuum gets main brush jammed in a room, it's instantly declared untidy"; rescuing it is a hero job
         self.app.pass_report("zoe", "kitchen", points=4)
         self.assertTrue(self.app.state()["board"]["kitchen"]["clean_until"])
-        self.app.set(ERR, "main_brush_jammed", ago=60)
-        self.tick()
+        self.app.set(ERR, "main_brush_jammed")
+        self.tick(time.time() + 60)
         st = self.app.state()
         self.assertFalse(st["board"]["kitchen"]["clean_until"])                 # untidy at once
         self.assertEqual(st["tidy_spaces"]["kitchen"]["state"], "untidy")
@@ -70,8 +70,8 @@ class RobotHeroJobs(Case):
 
     def test_auto_verified_rescue_does_not_claim_unverified_room_tidying(self):
         self.app.pass_report("zoe", "kitchen", points=4)
-        self.app.set(ERR, "main_brush_jammed", ago=60)
-        self.tick()
+        self.app.set(ERR, "main_brush_jammed")
+        self.tick(time.time() + 60)
         ev = self.physically_finish("max", "help_rescue_down")
         self.assertEqual(ev["partial_of"], ["kitchen"])
         st = self.app.state()
@@ -92,12 +92,40 @@ class RobotHeroJobs(Case):
     def test_a_room_without_jobs_is_marked_untidy(self):
         self.app.post("/api/space_tidy", {"space": "porch", "tidy": True, "by": "jordan"})
         self.app.set(ROOM, "Porch")
-        self.app.set(ERR, "main_brush_jammed", ago=60)
-        self.tick()
+        self.app.set(ERR, "main_brush_jammed")
+        self.tick(time.time() + 60)
         st = self.app.state()
         self.assertEqual(st["tidy_spaces"]["porch"]["state"], "untidy")
         self.assertEqual(st["board"]["help_rescue_down"]["price"], 3)
         self.assertIn("part of Porch", st["board"]["help_rescue_down"]["note"])
+
+    def test_first_confirmed_jam_in_unrated_space_survives_restart(self):
+        self.assertEqual(self.app.state()["tidy_spaces"]["porch"]["state"], "unknown")
+        self.app.set(ROOM, "Porch")
+        self.app.set(ERR, "main_brush_jammed", ago=60)
+        self.tick()
+        self.h = self.vh.Helper(vars(self.s), HELP)
+        self.tick()
+        events = [e for e in self.s.read_events() if e["type"] == "space_tidy" and e["space"] == "porch"]
+        self.assertEqual([e["tidy"] for e in events], [False])
+        self.assertEqual(self.app.state()["tidy_spaces"]["porch"]["state"], "untidy")
+
+    def test_jam_supersedes_room_only_readiness_without_chore_credit(self):
+        self.s.append({"type":"vacuum_ready", "spaces":["kitchen"], "ts":time.time()-60})
+        self.assertEqual(self.app.state()["tidy_spaces"]["kitchen"]["state"], "tidy")
+        self.app.set(ERR, "main_brush_jammed", ago=60)
+        self.tick()
+        self.assertEqual(self.app.state()["tidy_spaces"]["kitchen"]["state"], "untidy")
+        self.assertFalse(self.app.state()["board"]["kitchen"]["clean_until"])
+        self.s.append({"type":"vacuum_ready", "spaces":["kitchen"], "ts":time.time()+1})
+        self.assertEqual(self.app.state()["tidy_spaces"]["kitchen"]["state"], "tidy")
+
+    def test_late_observation_of_a_jam_preserves_a_newer_tidy_confirmation(self):
+        self.app.post("/api/space_tidy", {"space":"porch", "tidy":True, "by":"jordan"})
+        self.app.set(ROOM, "Porch")
+        self.app.set(ERR, "main_brush_jammed", ago=600)
+        self.tick()
+        self.assertEqual(self.app.state()["tidy_spaces"]["porch"]["state"], "tidy")
 
     def test_stranded_with_a_flat_battery_is_a_carry_home_rescue_without_tidying(self):
         self.app.pass_report("zoe", "kitchen", points=4)
@@ -289,8 +317,8 @@ class RobotHeroJobs(Case):
     def test_no_job_at_bedtime_but_the_room_is_untidy_at_once(self):
         self.app.pass_report("zoe", "kitchen", points=4)
         self.app.post("/api/bedtime", {"by": "jordan", "on": True})
-        self.app.set(ERR, "main_brush_jammed", ago=60)
-        self.tick()
+        self.app.set(ERR, "main_brush_jammed")
+        self.tick(time.time() + 60)
         st = self.app.state()
         self.assertFalse(st["board"]["kitchen"]["clean_until"])
         self.assertEqual(self.job("help_rescue_down").get("closed"), "on_demand")
