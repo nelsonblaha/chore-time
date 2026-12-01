@@ -38,6 +38,7 @@ from failover import Authority, FencedError  # noqa: E402
 AUTHORITY = Authority(HOUSE.get("failover"), DATA)
 import envelopes  # noqa: E402
 import vacuum_help  # noqa: E402
+import plex_viewer  # noqa: E402
 envelopes.configure(HOUSE.get("envelopes"), str(DATA / "envelopes_printed.json"))
 import schedule  # noqa: E402
 schedule.configure(HOUSE.get("kid_calendar"), str(DATA / "kid_calendar.json"))
@@ -3297,11 +3298,13 @@ def derive():
     if "TVS" in globals():
         try:
             kid_order_ = {kid_["id"]: i for i, kid_ in enumerate(c["kids"])}
+            buyers_ = reward_session_buyers(evs)   # the ledger's own answer; never the sorted lists below
             for saved_ in saved_tv_rewards(evs):
                 if saved_["tv"] in tvs:
                     saved_["kids"].sort(key=lambda kid_: kid_order_.get(kid_, len(kid_order_)))
                     public_saved_ = {k: v for k, v in saved_.items() if k != "playback"}
                     public_saved_["position_saved"] = bool(saved_.get("playback"))
+                    public_saved_["buyer"] = buyers_.get(saved_["session_id"])
                     movie_fraction_ = saved_movie_remaining_fraction(saved_.get("playback"))
                     if movie_fraction_ is not None:
                         public_saved_["movie_remaining_fraction"] = movie_fraction_
@@ -3313,6 +3316,7 @@ def derive():
                     tvs[saved_["tv"]].setdefault("reward_audiences", []).append({
                         "session_id": saved_["session_id"], "reward": saved_["reward"],
                         "expected_kids": list(saved_["kids"]), "expected_count": len(saved_["kids"]),
+                        "buyer": buyers_.get(saved_["session_id"]),
                         "state": "paused", "remaining_s": saved_["remaining_s"],
                         "paused_at": saved_["paused_at"], "started_at": saved_["paused_at"],
                         "valid_until": saved_["paused_at"], "kinds": saved_.get("kinds") or []})
@@ -3330,8 +3334,11 @@ def derive():
                             continue
                         session_ = u.get("group") or u["id"]
                         row_ = audience_.setdefault(session_, {"session_id": session_, "reward": u["what"],
+                                                                 "buyer": buyers_.get(session_),
+                                                                 "purchased_at": u["ts"],
                                                                  "expected_kids": [], "active": False,
                                                                  "valid_until": u["until"], "kinds": u.get("kinds") or []})
+                        row_["purchased_at"] = min(row_["purchased_at"], u["ts"])
                         if u["kid"] not in row_["expected_kids"]:
                             row_["expected_kids"].append(u["kid"])
                         row_["active"] = row_["active"] or not u.get("armed")
@@ -3343,6 +3350,18 @@ def derive():
                         row_["expected_count"] = len(row_["expected_kids"])
                         row_["state"] = "active" if row_.pop("active") else "waiting"
                     if audience_:
+                        # Whose turn this TV is: the running session, else the purchase whose clock starts next
+                        # (oldest purchase first, the same order the TV guard uses). Named outright so no reader
+                        # has to work the buyer or the turn out of a sorted list.
+                        turn_ = sorted(audience_.values(), key=lambda row_: (
+                            row_["state"] != "active", row_.get("started_at") or 0, row_["purchased_at"]))[0]
+                        tvs[tid]["reward_owner"] = {k: turn_[k] for k in (
+                            "session_id", "reward", "buyer", "state", "expected_kids", "kinds")}
+                        hold_ = (GUARD.get("plex_viewer_hold") or {}).get(tid) or {}
+                        if hold_.get("session_id") == turn_["session_id"] and turn_["state"] == "waiting" \
+                                and not hold_.get("released") and time.time() - hold_.get("seen", 0) < 15:
+                            tvs[tid]["plex_viewer_hold"] = {k: hold_.get(k) for k in (
+                                "session_id", "since", "until", "reason")}
                         tvs[tid]["reward_audiences"] = sorted(list(audience_.values()) + tvs[tid].get("reward_audiences", []), key=lambda row_: (
                             row_["state"] != "active", row_.get("started_at") or row_["valid_until"]))
                     # when it actually locks: the running clocks, then any queued purchases back to back (armed = not started)
@@ -5062,6 +5081,7 @@ class H(BaseHTTPRequestHandler):
                               "playback": saved_.get("playback"), "by": b["by"]})
                 GUARD.setdefault("hard_lock", {}).pop(tv_, None)
                 GUARD.setdefault("standby", {})[tv_] = False
+                plex_viewer_note_resume(tv_, session_, ev_, saved_["reward"])
                 queue_tv_reward_resume(tv_, saved_.get("playback"))
                 after_change()
                 ilog({"src": "tv_reward", "action": "resume", "tv": tv_, "session": session_,
@@ -5176,6 +5196,7 @@ class H(BaseHTTPRequestHandler):
                               **({"together": participants_} if joiners_ else {})})
                 GUARD.setdefault("hard_lock", {}).pop(tv_, None)
                 GUARD.setdefault("standby", {})[tv_] = False
+                plex_viewer_note_resume(tv_, session_, ev_, saved_["reward"])
                 queue_tv_reward_resume(tv_, saved_.get("playback"))
                 after_change()
                 ilog({"src": "tv_reward", "action": "child_resume", "tv": tv_, "session": session_,
@@ -7672,6 +7693,166 @@ def tv_reward_lifecycle(evs):
     return state
 
 
+def reward_session_buyers(evs):
+    """Original star buyer of each purchased screen-reward session, read from the ledger alone.
+
+    The buyer's own spend has no ``with_buyer``; every companion's spend names the buyer in ``with_buyer``.
+    Joining late or resuming with a sibling rewrites the session's spends and keeps that marker, so the buyer
+    survives sharing, pause and resume. Kid order and audience order never decide it: a session whose spends
+    disagree, or an old shared session without the marker, has no buyer (None).
+    """
+    undone = {e["ref"] for e in evs if e["type"] == "undo"}
+    named, own = {}, {}
+    for e in evs:
+        if e["type"] != "spend" or e["id"] in undone or not e.get("kid") \
+                or e.get("reward") not in ("show", "movie", "games"):
+            continue
+        session = e.get("group") or e["id"]
+        if e.get("with_buyer"):
+            named.setdefault(session, set()).add(e["with_buyer"])
+        else:
+            own.setdefault(session, set()).add(e["kid"])
+    out = {}
+    for session in set(named) | set(own):
+        marked, alone = named.get(session, set()), own.get(session, set())
+        if len(marked) == 1 and alone <= marked:
+            out[session] = next(iter(marked))
+        elif not marked and len(alone) == 1:
+            out[session] = next(iter(alone))
+        else:
+            out[session] = None
+    return out
+
+
+def plex_viewer_hold(tid, t, u, what, tok, now=None):
+    """True while an armed show/movie clock waits for the buyer's verified native Plex playback.
+
+    Only on a TV with ``plex_viewer`` settings, only with its native Plex app in front (or the Cast receiver
+    while Home Assistant says it is moving this very session there), and only while Home Assistant's receipt
+    says the viewer guard is enforcing. Anything else starts the clock exactly as before, ordinary casting
+    included. While a fresh receipt names this session (the buyer is at the picker, or the profile is being
+    switched) or reports someone else's verified playback, the clock simply waits. Without such a receipt
+    the wait is limited to ``max_hold_s`` in total, counted only while actually waiting in front of Plex.
+    """
+    conf = plex_viewer.settings(t)
+    if not conf or what not in ("stream", "cast") or u.get("what") not in plex_viewer.REWARDS:
+        return False
+    now = time.time() if now is None else float(now)
+    session = u.get("group") or u["id"]
+    receipt = plex_viewer.read(ha_get(conf["entity"], tok), now)
+    holds = GUARD.setdefault("plex_viewer_hold", {})
+    hold = holds.get(tid) if (holds.get(tid) or {}).get("session_id") == session else None
+
+    def release(why):
+        if hold and not hold.get("released"):
+            hold["released"] = why
+            ilog({"src": "tv", "tv": tid, "action": "plex_viewer_release", "session": session, "why": why,
+                  "unsettled_s": round(hold["unsettled_s"]), "after_s": round(now - hold["since"])})
+        return False
+
+    if not (app_of(t, tok) in conf["apps"] if what == "stream" else plex_viewer.managed_cast(receipt, session)):
+        return release("other_app")   # another app, or casting that is not HA's own transfer of this session
+    state = plex_viewer.standing(receipt, session)
+    if state == "off":
+        return release("guard_not_enforcing")
+    if state == "verified":
+        return release("verified")
+    if hold and hold.get("released"):
+        return False   # this session already gave up its wait; never hold it twice
+    if not hold:
+        hold = holds[tid] = {"session_id": session, "since": now, "seen": now, "unsettled_s": 0.0}
+        ilog({"src": "tv", "tv": tid, "action": "plex_viewer_hold", "session": session,
+              "max_hold_s": conf["max_hold_s"], "reason": plex_viewer.reason(receipt, session),
+              "expected_profile": receipt["expected_profile"], "observed_profile": receipt["observed_profile"],
+              "receipt_session": receipt["reward_session"]})
+        threading.Thread(target=after_change, daemon=True).start()   # publish the wait
+    if state == "unsettled" and 0 < now - hold["seen"] <= 10:   # consecutive guard passes spent without a
+        hold["unsettled_s"] += now - hold["seen"]                # receipt for this turn; other time is free
+    hold["seen"] = now
+    if hold["unsettled_s"] >= conf["max_hold_s"]:
+        return release("max_hold")
+    why = plex_viewer.reason(receipt, session)
+    if hold.get("reason") != why:
+        ilog({"src": "tv", "tv": tid, "action": "plex_viewer_waiting", "session": session, "reason": why})
+    hold["reason"] = why
+    hold["until"] = now + conf["max_hold_s"] - hold["unsettled_s"] if state == "unsettled" else None
+    return True
+
+
+def plex_viewer_note_resume(tid, session, event, reward):
+    """Remember a just-resumed show/movie so verified Plex playback can restart its clock without loss."""
+    conf = plex_viewer.settings(TVS.get(tid))
+    if not conf or reward not in plex_viewer.REWARDS:
+        return
+    GUARD.setdefault("plex_viewer_resume", {})[tid] = {
+        "session_id": session, "event": event["id"], "at": event["ts"], "seen": event["ts"],
+        "unsettled_s": 0.0, "remaining_s": float(event["remaining_s"]), "playback": event.get("playback")}
+
+
+def plex_viewer_reanchor(tok, now=None):
+    """Give a resumed reward its full saved time from the moment its buyer's Plex playback is verified.
+
+    A resume starts the clock at the press. When the viewer guard is enforcing, the seconds until the buyer's
+    profile is really playing are handed back once, by a newer resume transition for the same session. The
+    same rule as a first start decides how long that may take: no limit while a fresh receipt names this
+    session or reports someone else's playback, ``max_hold_s`` in total otherwise. Never once the resumed time
+    has run out, another app is being watched, the reward was paused again, or a grown-up changed that clock.
+    """
+    pending = GUARD.setdefault("plex_viewer_resume", {})
+    for tid, row in list(pending.items()):
+        t = TVS.get(tid)
+        conf = plex_viewer.settings(t)
+        now_ = time.time() if now is None else float(now)
+
+        def drop(why, tid=tid, row=row, now_=now_):
+            pending.pop(tid, None)
+            ilog({"src": "tv_reward", "action": "plex_viewer_resume_unchanged", "tv": tid,
+                  "session": row["session_id"], "why": why, "after_s": round(now_ - row["at"])})
+
+        if not conf:
+            drop("no_settings")
+            continue
+        if now_ >= row["at"] + row["remaining_s"]:
+            drop("reward_ended")
+            continue
+        what, _ = tv_status(t, tok)
+        receipt = plex_viewer.read(ha_get(conf["entity"], tok), now_)
+        in_plex = (what == "stream" and app_of(t, tok) in conf["apps"]) or \
+            (what == "cast" and plex_viewer.managed_cast(receipt, row["session_id"]))
+        if what in ("stream", "cast", "hdmi") and not in_plex:
+            drop("other_app")   # the resumed time is being used on something else
+            continue
+        state = plex_viewer.standing(receipt, row["session_id"])
+        if state == "off" and in_plex:
+            drop("guard_not_enforcing")
+            continue
+        if state != "verified" or not in_plex:
+            if state not in ("waiting", "occupied") and 0 < now_ - row["seen"] <= 10:
+                row["unsettled_s"] += now_ - row["seen"]
+            row["seen"] = now_
+            if row["unsettled_s"] >= conf["max_hold_s"]:
+                drop("max_hold")
+            continue
+        with TV_REWARD_LOCK:
+            evs = read_events()
+            newest = tv_reward_lifecycle(evs).get(row["session_id"])
+            if not newest or newest["id"] != row["event"]:
+                drop("superseded")
+                continue
+            if any(e["type"] in ("tv_set_until", "tv_unlock") and e["ts"] >= row["at"]
+                   and e.get("tv") in (tid, "*") for e in evs):
+                drop("adult_adjusted")
+                continue
+            pending.pop(tid, None)
+            append({"type": "tv_reward_resume", "session": row["session_id"], "tv": tid,
+                    "remaining_s": row["remaining_s"], "until": now_ + row["remaining_s"],
+                    "playback": row.get("playback"), "by": "plex_viewer", "ref": row["event"],
+                    "held_s": round(now_ - row["at"], 1)})
+        ilog({"src": "tv_reward", "action": "plex_viewer_resume_reanchored", "tv": tid,
+              "session": row["session_id"], "held_s": round(now_ - row["at"])})
+        threading.Thread(target=after_change, daemon=True).start()
+
+
 def _tv_grants(evs, now=None, reward_lifecycle=True):
     """Per TV: active unlocks [{id, until, kinds, kid, what, by, maxdur, ts}] after adult adjustments."""
     now = now or time.time()
@@ -7828,6 +8009,30 @@ def chore_time(tok):
     return start + hrs * 3600
 
 
+def armed_clocks_to_start(tid, t, us, what, tok):
+    """The waiting purchases on this TV whose clocks start now, given what the TV is doing.
+
+    Oldest purchase first, one session at a time ("together" purchases share a clock), and never while
+    another session's clock is running. A show or movie waiting for its buyer's Plex profile (see
+    plex_viewer_hold) does not start, and nothing queued behind it starts ahead of it.
+    """
+    us = [u for u in us if u["what"] != "vr"]
+    running = [v for v in us if not v.get("armed") and v["until"] > time.time()]
+    started_g, held_g, out = set(), set(), []
+    for u in sorted(us, key=lambda v: v["ts"]):
+        g_ = u.get("group") or u["id"]
+        if not (u.get("armed") and what in set(u["kinds"])
+                and not any((v.get("group") or v["id"]) != g_ for v in running)
+                and (not started_g or g_ in started_g)):
+            continue
+        if g_ not in started_g and (held_g or plex_viewer_hold(tid, t, u, what, tok)):
+            held_g.add(g_)
+            continue
+        started_g.add(g_)
+        out.append(u)
+    return out
+
+
 def start_armed_clocks(tok, unl):
     """Chore time OFF: TVs are free, but a show a kid PAID for still starts its clock when the TV
     is first in use, so the time left (login screen, her screen) is real. Mirrors the chore-time loop below."""
@@ -7836,16 +8041,10 @@ def start_armed_clocks(tok, unl):
         if not any(u.get("armed") for u in us):
             continue
         what, _ = tv_status(t, tok)
-        running = [v for v in us if not v.get("armed") and v["until"] > time.time()]
-        started_g = set()
-        for u in sorted(us, key=lambda v: v["ts"]):
-            g_ = u.get("group") or u["id"]
-            if u.get("armed") and what in set(u["kinds"]) and not any((v.get("group") or v["id"]) != g_ for v in running) \
-                    and (not started_g or g_ in started_g):
-                started_g.add(g_)
-                append({"type": "tv_started", "ref": u["id"], "tv": tid, "what": what, "chore_time": False})
-                ilog({"src": "tv", "tv": tid, "action": "clock_started", "ref": u["id"], "chore_time": False})
-                threading.Thread(target=after_change, daemon=True).start()
+        for u in armed_clocks_to_start(tid, t, us, what, tok):
+            append({"type": "tv_started", "ref": u["id"], "tv": tid, "what": what, "chore_time": False})
+            ilog({"src": "tv", "tv": tid, "action": "clock_started", "ref": u["id"], "chore_time": False})
+            threading.Thread(target=after_change, daemon=True).start()
 
 
 def watch_tvs():
@@ -7864,6 +8063,10 @@ def watch_tvs():
     while True:
         try:
             refresh_spotify_interruption(tok)
+            try:
+                plex_viewer_reanchor(tok)
+            except Exception as ex:  # noqa: BLE001
+                print("plex viewer resume error", ex, flush=True)
             try:
                 vr_timers(tok)
             except Exception as ex:  # noqa: BLE001
@@ -7994,13 +8197,11 @@ def watch_tvs():
                 running = [v for v in unl.get(tid, []) if not v.get("armed") and v["what"] != "vr" and v["until"] > time.time()]
                 if running:
                     GUARD.setdefault("tv_last_end", {})[tid] = max(v["until"] for v in running)
-                started_g = set()
+                starting = {v["id"] for v in armed_clocks_to_start(tid, t, unl.get(tid, []), what, tok)}
                 for u in sorted(unl.get(tid, []), key=lambda v: v["ts"]):
                     kinds, maxdur = set(u["kinds"]), u.get("maxdur")
                     g_ = u.get("group") or u["id"]
-                    if u.get("armed") and what in kinds and not any((v.get("group") or v["id"]) != g_ for v in running) \
-                            and (not started_g or g_ in started_g):
-                        started_g.add(g_)
+                    if u["id"] in starting:
                         append({"type": "tv_started", "ref": u["id"], "tv": tid, "what": what})
                         ilog({"src": "tv", "tv": tid, "action": "clock_started", "ref": u["id"], "group": u.get("group")})
                         print("TV guard: clock started", tid, u["id"], flush=True)

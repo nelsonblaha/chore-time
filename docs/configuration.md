@@ -130,7 +130,7 @@ Every section is optional. A missing section means that feature is off. `example
 | `adults` | per grown-up: `presence` entity + `home_state`, `notify` phone services, optional `buzz_notify` watch services, and optional fail-quiet `buzz_gate: {entity, states}` (the watch is contacted only in an allowed state; phone/dashboard requests remain available). The first one with `notify` is the lead adult |
 | `quiet_hours` | `[{"weekdays": [5, 6], "until": "08:00"}]`: no pings before then |
 | `hours` | `chore_start`, `chore_end` (hours the TV guard and Hubs are active), `bed_end` (overnight bedtime boundary; default 5) |
-| `tvs` | per TV: `name`, `icon`, `ip`, `kind` (`sony`, `vizio` or other), `television`, `players`, `remote`. `finish_show: true` if its player reports playback position. `home_first` = a remote that must press Home before a cast (Vizio) |
+| `tvs` | per TV: `name`, `icon`, `ip`, `kind` (`sony`, `vizio` or other), `television`, `players`, `remote`. `finish_show: true` if its player reports playback position. `home_first` = a remote that must press Home before a cast (Vizio). Optional `plex_viewer` (`entity`, `apps` default `["com.plexapp.android"]`, `max_hold_s` default 120, kept within 30 to 900): a receipt sensor from Home Assistant about who is watching this TV's native Plex app. While that receipt says its guard is on, a bought show or movie clock waits until the buyer's own Plex profile is really playing, and a resumed reward gets its waiting seconds back once. Without the setting, in any other app, or with the guard off, nothing changes. See [the viewer receipt](#native-plex-viewer-receipt) |
 | `hubs` | per Hub: `ip`, `entity`, `room`, optional `floorplan_room`, `household`, and `from_h` (don't light it up before this hour, e.g. in a bedroom). `floorplan_room` is the stable map key when it differs from `room`. A physical Hub sends its current foreground child with its display-bound child credential; `sensor.chore_state.hub_child_sessions` exposes only the configured display/entity, child id/name, start and bounded observation/expiry times. Picker, lock, logout, invalid credentials, or a missing heartbeat clear the child; phones, HA previews, TVs and aliases cannot publish it. In a two-house family, a successful kid login on a household-labelled display immediately selects that house for 15 minutes and fires an expiring `chore_kid_display_presence` HA event with the kid, house, room and display id. |
 | `trusted_display_proxy` | Optional identity recovery for a dedicated, LAN-only reverse proxy: `token_file` (mode `0600`), exact `peer_cidrs`, and optional `token_header`/`forwarded_header`. The proxy must strip client-supplied identity headers, inject the protected token, and put its observed client last in the forwarded list. Chore accepts only a forwarded address already configured as a Hub/TV, and uses it only for display UI/session behavior; loopback and grown-up authorization always use the raw TCP peer. Pin verified proxy `/32`s rather than a cluster-wide CIDR, revalidate after rescheduling, and prove forged headers and WAN/tunnel traffic fail before moving a display. |
 | `peer_pin_reset` | Optional two-child PIN recovery across two fixed Hubs. `displays` names the two entries in `hubs`; `kids` lists eligible protected profiles; `adult` receives the placement warning. The child who forgot a PIN stays at one Hub while a different child unlocks their own profile at the other and continuously holds the help button while the first child privately enters the new PIN. Completion moves one existing point from the resetting child to the helper; it does not increase lifetime earnings. `valid_seconds` defaults to 300, `offline_seconds` to 8, and `hold_fresh_seconds` to 1.5. If either Hub stops heartbeating, recovery fails closed until both are online and the named adult physically checks their rooms from the inspection queue or actionable notification. A direct watch alert honors that adult's optional `buzz_gate`; the dashboard review remains visible meanwhile. This is a physical-separation safeguard, not proof against colluding children or compromised devices. |
@@ -180,3 +180,45 @@ is checked again when the request reaches the head of the queue.
 plays only a chime and no voice (it can't fetch Home Assistant's own TTS links, e.g. a Music Assistant player
 that can't resolve HA's internal hostname), add `"media_base": "http://<HA address the speaker can reach>:8123"`:
 Chore Time then makes the audio itself and plays it from there. VR warnings are said twice.
+
+## Native Plex viewer receipt
+
+Optional, per TV (`tvs.<id>.plex_viewer`). Home Assistant decides who is watching and publishes a receipt
+sensor; Chore Time only reads it.
+
+What Chore Time publishes for every TV, in `tv.tvs.<id>` of the state:
+
+| field | meaning |
+|---|---|
+| `reward_owner` | whose turn the TV is: `{session_id, reward, buyer, state, expected_kids, kinds}`. The running session (`state: "active"`), else the oldest waiting purchase (`"waiting"`), the one whose clock starts next. Absent when no show, movie or games purchase is running or waiting |
+| `reward_audiences[].buyer` | the child who originally bought that session, for `active`, `waiting` and `paused` rows. It comes from the purchase records, survives a late joiner, a pause and a resume, and is `null` when the records do not say. `expected_kids` is in family order and says nothing about who bought |
+| `reward_audiences[].purchased_at` | when the session was bought (`active` and `waiting` rows) |
+| `saved_rewards[].buyer`, `paused_reward.buyer` | the same buyer on a banked reward |
+| `plex_viewer_hold` | only while a clock is waiting: `{session_id, since, until, reason}`. `reason` is `playback` or `profile` (the receipt names this session), `other_playback` (someone else's verified playback), `other_session` or `stale_receipt`. `until` is `null` for the first three; for the last two it is when the bounded wait gives up and the clock starts |
+
+What Chore Time reads from the receipt sensor's attributes:
+
+| attribute | type | meaning |
+|---|---|---|
+| `enabled` | JSON `true`/`false` | the switch: `true` while the guard is on. Anything else: no wait at all |
+| `valid_until` | number, epoch seconds | the receipt is fresh before this time. Lapsed, missing, not a number or more than a day ahead: not fresh |
+| `reward_session` | string or `null` | the `session_id` the receipt is about |
+| `expected_profile` | string | the Plex profile that should be watching |
+| `observed_profile` | string | the Plex profile actually seen |
+| `playback_verified` | JSON `true`/`false` | `true` once the expected profile is really playing |
+| `managed_reward_cast` | JSON `true`/`false`, optional | `true` while Home Assistant itself is moving this `reward_session` onto the TV's own Plex Cast receiver. Only then, and only for that session, does Cast in front count like the native app. Any other casting keeps its ordinary behaviour |
+
+The sensor's state may be any text except `unknown` and `unavailable`. With one of `apps` in front on that TV
+(or Cast in front with `managed_reward_cast` for this session) and a `show` or `movie` whose turn it is, a
+guard that is on is read like this:
+
+| the receipt | the clock |
+|---|---|
+| fresh, names this session, `playback_verified` is `true` and `observed_profile` equals a non-empty `expected_profile` | starts (a resumed reward restarts with its full saved time) |
+| fresh, names this session, not verified yet (the picker, a profile switch) | waits for as long as the receipt stays fresh and keeps naming the session |
+| fresh, `playback_verified` is `true` for no session or another one (someone else is watching) | waits the same way; that programme is never taken as the buyer's |
+| fresh, about nothing or another session, nothing verified; or not fresh | waits for `max_hold_s` in total, counted only while waiting in front of Plex, then starts as it always did |
+
+Nothing queued behind a waiting session starts ahead of it. A purchase that never starts still lapses 90
+minutes after it was bought, as before. The TV guard looks every two seconds; renew the receipt before
+`valid_until`, because a receipt that is not fresh only earns the bounded wait.
