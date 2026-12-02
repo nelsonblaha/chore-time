@@ -42,6 +42,7 @@ import urllib.parse
 from datetime import datetime, timedelta
 from pathlib import Path
 from entry_edges import entry_edges
+import vacuum_landing
 import schedule
 
 # Filled from house.json "vacuum" by configure(); see example-config/house.json.
@@ -149,6 +150,12 @@ def configure(v):
     ENTRY_SENSORS, ENTRY_DOORS = set(v.get("entry_sensors") or []), set(v.get("entry_doors") or [])
     APPROACH_SENSORS = set(v.get("approach_sensors") or ENTRY_SENSORS)
     APPROACH_ROOMS = set(v.get("approach_rooms") or [])
+    global LANDING_PAUSE
+    landing = v.get("landing_pause") or {}
+    LANDING_PAUSE = {**landing, "doors": ENTRY_DOORS, "approach_rooms": APPROACH_ROOMS, "segments": SEGMENTS,
+                     "lower_entries": {key: SENSORS[key] for key in ENTRY_SENSORS-APPROACH_SENSORS if key in SENSORS},
+                     "approach_sensors": APPROACH_SENSORS, "floor": v.get("floor") or (v.get("occupancy") or {}).get("floor"),
+                     "occupancy": (v.get("occupancy") or {}).get("sensor")} if landing else {}
     floor_name = v.get("floor") or (v.get("occupancy") or {}).get("floor") or "downstairs"
     safe_floor = "".join(c if c.isalnum() else "_" for c in floor_name.lower()).strip("_")
     PRESENCE_PAUSE_PUBLISH = v.get("presence_pause_publish") or \
@@ -186,6 +193,7 @@ ENTRY_SENSORS = set()   # motion at the ways onto this floor (house.json vacuum.
 ENTRY_DOORS = set()     # door contacts: opened = a person, always (vacuum.entry_doors)
 APPROACH_SENSORS = set()  # first hints someone could be approaching this floor; fail closed for camera privacy
 APPROACH_ROOMS = set()    # presence-tracker rooms on stairs/landing, even when not assigned to this floor
+LANDING_PAUSE = {}
 PATH_WINDOW_S = 90      # 2+ different non-robot rooms tripping within this = someone walking through
 START_QUIET_S = 20 * 60      # Q6
 SETTLED_ELSEWHERE_QUIET_S = 10 * 60  # positive fresh whole-floor placement may shorten only pre-start admission
@@ -2421,6 +2429,13 @@ class Pilot:
         pause_signal = self.requested_presence_pause(now) if request_run else self.presence_pause(
             now, include_path=ph == "running" and vs == "cleaning" and D.get("run_kind") != "manual")
         self.publish_presence_pause(pause_signal, now)
+        landing = None
+        if ph in ("paused", "resuming"):
+            landing = vacuum_landing.update(self, LANDING_PAUSE, now, pause_signal, D.get("landing_hold"))
+            if landing:
+                D["landing_hold"] = landing
+            if landing and landing.get("upstairs") and (pause_signal or {}).get("clearing"):
+                pause_signal = {}
         quiet_hold = bool(FULL_POWER_VACANCY and ph in ("running", "paused", "resuming")
                           and vs in ("paused", "cleaning") and self.require_quiet(v, now))
         if quiet_hold:
@@ -2581,6 +2596,9 @@ class Pilot:
                     self.call("vacuum.pause", {"entity_id": VAC})
                     D.update(phase="paused", paused_at=now, pause_sent=now, resume_fallback=False, occ_quiet_since=None)
                     D["pauses"].append({"ts": now, "who": who, "robot_in": D.get("cur")})
+                    hold = vacuum_landing.update(self, LANDING_PAUSE, now, pause_signal, None)
+                    if hold:
+                        D["landing_hold"] = hold
                     self.log("pause", who=who, robot_in=D.get("cur"))
                 elif not FULL_POWER_VACANCY and (D.get("groups") or [{}])[D.get("gi", 0)].get("mode") != "smart_mode":
                     t = self.tier()
@@ -2654,12 +2672,24 @@ class Pilot:
                 ((0, pause_signal["reason"]) if pause_signal else
                  self.quiet_for(exclude={D.get("cur")} - {None}, held=False))
             age = max(0, now - D["paused_at"])
+            if landing and landing.get("downstairs_at"):
+                age = max(0, now - landing["downstairs_at"])
+            elif landing and landing.get("upstairs") and not pause_signal:
+                # A witnessed upstairs return satisfies the resume debounce. The
+                # unresolved landing interval never counted toward a docking timeout.
+                q, age = RESUME_QUIET_S, RESUME_QUIET_S
             fault = self.robot_fault()
             if vs in ("returning", "docked"):
                 D["phase"] = "docking"
                 self.log("sent_home_elsewhere", robot_in=D.get("cur"))
             elif fault:
                 info["why"] = "paused: robot fault %s must be cleared before any resume or dock command" % fault
+            elif landing and not landing.get("downstairs_at") and (not landing.get("upstairs") or pause_signal):
+                info["why"] = ("paused: " + pause_signal["reason"] if landing.get("upstairs") and pause_signal else
+                               "paused: waiting for an upstairs room or a confirmed entry downstairs")
+                if vs == "cleaning" and now - D.get("pause_sent", D["paused_at"]) >= 30:
+                    self.call("vacuum.pause", {"entity_id": VAC})
+                    D["pause_sent"] = now
             elif min(q, age) < RESUME_QUIET_S and age >= PARK_DOCK_S:
                 self.call("vacuum.return_to_base", {"entity_id": VAC})
                 D["phase"] = "docking"
@@ -2691,6 +2721,11 @@ class Pilot:
                       (RESUME_QUIET_S, "requested rooms and route clear")) if request_run else \
                 ((0, pause_signal["reason"]) if pause_signal else
                  self.quiet_for(exclude={D.get("cur")} - {None}, held=False))
+            if landing and not landing.get("downstairs_at"):
+                if not landing.get("upstairs"):
+                    q, who = 0, "waiting for a confirmed destination"
+                elif not pause_signal:
+                    q = RESUME_QUIET_S
             fault = self.robot_fault()
             if vs in ("returning", "docked"):
                 D["phase"] = "docking"
@@ -2790,6 +2825,11 @@ class Pilot:
             return "run under way: the robot is %s%s" % (vs, togo)
         if ph == "paused":
             p = (D.get("pauses") or [{}])[-1]
+            landing = D.get("landing_hold") or {}
+            if landing and landing.get("since") == D.get("paused_at"):
+                if landing.get("downstairs_at"):
+                    return "paused: someone entered downstairs; waiting for the floor to clear"
+                return "paused: waiting for the hallway to clear and the person to reach an upstairs room"
             return "paused: someone came in (%s); resumes after they leave" % (p.get("who") or "someone")
         if ph == "between":
             return "between room groups: waiting for %s to stay empty" % FLOOR
