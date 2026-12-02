@@ -1279,13 +1279,14 @@ class Pilot:
         now = time.time() if now is None else now
         tracker = self.get(OCC["sensor"])
         attrs = tracker.get("attributes") or {}
+        observed_at = attrs.get("observed_at")
         valid_until = attrs.get("valid_until")
         fresh = tracker.get("state") == "ok" and attrs.get("roster_complete") is True \
-            and type(valid_until) in (int, float) and math.isfinite(valid_until) \
-            and now < valid_until <= now + 120
+            and all(type(v) in (int, float) and math.isfinite(v) for v in (observed_at, valid_until)) \
+            and observed_at <= now < valid_until <= observed_at + 120
         floor = (attrs.get("floors") or {}).get(OCC.get("floor")) or {}
         settled = floor.get("settled_elsewhere_since")
-        positive = type(settled) in (int, float) and math.isfinite(settled) and 0 < settled <= now
+        positive = type(settled) in (int, float) and math.isfinite(settled) and 0 < settled <= observed_at
         if fresh and floor.get("state") == "vacant" and positive:
             return SETTLED_ELSEWHERE_QUIET_S
         return START_QUIET_S
@@ -2551,6 +2552,10 @@ class Pilot:
                     info["why"] = "waiting to retry at %s" % hm(D["last_attempt"] + RETRY_S)
                 elif now - D.get("pinned_at", 0) < PIN_SETTLE_S:
                     info["why"] = "letting the robot's map settle"
+                elif not remote_run and q < START_QUIET_S and self.start_quiet_s(time.time()) > q:
+                    # Re-read at the actual dispatch edge. A five-minute admission cannot survive a stale or revoked
+                    # settled-elsewhere attestation, while a room-level request keeps its independent exception.
+                    info["why"] = "waiting for sustained vacancy: the occupants are moving again"
                 else:
                     D["last_attempt"] = now
                     if pr:

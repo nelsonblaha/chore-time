@@ -99,6 +99,7 @@ class Upstairs(unittest.TestCase):
                floors={"upstairs": {"state": floor or ("occupied" if who else "vacant"), "rooms": ROOMS}}, rooms=rooms)
 
     def settled_elsewhere(self, vacancy_s, settled_s=120):
+        self.H[OCC]["attributes"]["observed_at"] = self.now[0]
         floor = self.H[OCC]["attributes"]["floors"]["upstairs"]
         floor.update(state="vacant", since=self.now[0] - vacancy_s,
                      settled_elsewhere_since=self.now[0] - settled_s)

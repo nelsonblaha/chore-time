@@ -5,6 +5,7 @@ quiet minutes. Its vacancy clock had latched at an earlier vacancy. Only occ_qui
 to run while someone was there, and the idle tick never got that far with a presence pause up. A whole occupied
 morning therefore left the old clock in place."""
 import unittest
+from unittest.mock import patch
 
 import test_chore_app as fixture
 import test_vacuum_upstairs as up
@@ -29,7 +30,7 @@ class VacancyClock(unittest.TestCase):
             downstairs["since"] = since
         if settled is not None:
             downstairs["settled_elsewhere_since"] = settled
-        self.S(TRACKER, "ok", valid_until=self.now[0] + valid_s, roster_complete=roster,
+        self.S(TRACKER, "ok", observed_at=self.now[0], valid_until=self.now[0] + valid_s, roster_complete=roster,
                floors={"downstairs": downstairs},
                rooms={room: {"state": "occupied", "people": ["Jordan"], "since": self.now[0]} for room in rooms})
 
@@ -106,6 +107,12 @@ class VacancyClock(unittest.TestCase):
                 self.floor("vacant", since=self.now[0] - 10 * 60, settled=settled,
                            valid_s=valid_s, roster=roster)
                 self.assertEqual(self.p.start_quiet_s(self.now[0]), 20 * 60)
+
+    def test_settled_evidence_revoked_at_the_dispatch_edge_does_not_start(self):
+        self.floor("vacant", since=self.now[0] - 350,
+                   settled=self.now[0] - 121, valid_s=90)
+        with patch.object(self.p, "start_quiet_s", side_effect=[5 * 60, 20 * 60]):
+            self.assertFalse(self.started(self.tick(0)))
 
     def test_recent_entry_still_restarts_the_measured_quiet_window(self):
         self.va.ENTRY_DOORS = {"binary_sensor.door"}
