@@ -7,6 +7,7 @@ morning therefore left the old clock in place."""
 import unittest
 
 import test_chore_app as fixture
+import test_vacuum_upstairs as up
 from entry_edges import entry_edges
 from test_vacuum_entry_edges import event
 
@@ -129,6 +130,121 @@ class VacancyClock(unittest.TestCase):
         self.S(TRACKER, "unavailable")
         self.assertEqual(self.p.quiet_for()[0], 0)
         self.assertIsNone(self.p.D["occ_quiet_since"])
+
+    # ha 14822 ---------------------------------------------------------------------------------------------------
+
+    def test_someone_on_the_stairs_restarts_the_clock_though_the_floor_stayed_vacant(self):
+        va = self.va
+        self.S(va.BATTERY, "20")                              # not ready, so the clock runs without a start
+        self.floor("vacant", since=self.now[0] - 3600)
+        self.tick(30)
+        self.S(TRACKER, "ok", valid_until=self.now[0] + 7200, roster_complete=True,
+               floors={"downstairs": {"state": "vacant", "since": self.now[0] - 3600, "rooms": []}},
+               rooms={"stairs": {"state": "occupied", "people": ["Jordan"], "since": self.now[0]}})
+        self.tick(30)
+        self.assertIsNone(self.p.D.get("occ_quiet_since"))    # the pause signal is up, the clock still restarts
+        crossed = self.now[0]
+        self.S(va.BATTERY, "100")
+        self.floor("vacant", since=self.now[0] - 3600 - 30)   # back upstairs; the tracker's floor since is unchanged
+        self.assertFalse(self.started(self.tick(30)))
+        self.assertAlmostEqual(self.p.quiet_for()[0], self.now[0] - crossed, delta=1)
+        self.now[0] = crossed + va.START_QUIET_S + 30
+        self.floor("vacant", since=crossed - 3600)
+        self.assertTrue(self.started(self.tick(30)))
+
+    def test_an_approach_sensor_that_cannot_see_or_an_open_entry_door_restarts_the_clock(self):
+        va = self.va
+        for entity, state in ((sorted(va.APPROACH_SENSORS)[0], "unavailable"), (sorted(va.ENTRY_DOORS)[0], "on")):
+            self.p.D.update(occ_quiet_since=self.now[0] - 3600, occ_quiet_floor=0)
+            self.floor("vacant", since=self.now[0] - 3600)
+            self.S(entity, state)
+            self.assertFalse(self.started(self.tick(30)))
+            self.assertIsNone(self.p.D.get("occ_quiet_since"))
+            self.S(entity, "off")
+            self.assertFalse(self.started(self.tick(30)))
+            self.assertLess(self.p.quiet_for()[0], 120)
+
+    def test_a_restart_never_carries_a_clock_from_the_earlier_process(self):
+        va = self.va
+        self.p.session_started = self.now[0]
+        self.p.D["occ_quiet_since"] = self.now[0] - 13 * 3600
+        self.floor("vacant", since=self.now[0] - 3600)        # even the tracker's long vacancy predates this process
+        self.assertFalse(self.started(self.tick(30)))
+        self.assertLess(self.p.quiet_for()[0], 120)
+        self.now[0] = self.p.session_started + va.START_QUIET_S + 30
+        self.floor("vacant", since=self.now[0] - 3600)
+        self.assertTrue(self.started(self.tick(30)))
+
+    def test_a_run_in_any_phase_keeps_its_clock_against_a_newer_tracker_since(self):
+        for phase in ("running", "paused", "resuming", "between"):
+            self.p.D.update(phase=phase, occ_quiet_since=self.now[0] - 600, occ_quiet_floor=0)
+            self.floor("vacant", since=self.now[0] - 5)       # e.g. the robot's own trips moved the tracker's since
+            self.assertEqual(round(self.p.occ_quiet()[0]), 600, phase)
+
+    def test_a_doubt_between_groups_restarts_the_between_group_clock(self):
+        self.p.D.update(phase="between", occ_quiet_since=self.now[0] - 600, occ_quiet_floor=0)
+        self.S(TRACKER, "ok", valid_until=self.now[0] + 7200, roster_complete=True,
+               floors={"downstairs": {"state": "vacant", "since": self.now[0] - 3600, "rooms": []}},
+               rooms={"stairs": {"state": "occupied", "people": ["Jordan"], "since": self.now[0]}})
+        self.p.refresh_vacancy_clock(self.now[0])
+        self.assertIsNone(self.p.D["occ_quiet_since"])
+        self.now[0] += 30
+        self.floor("vacant", since=self.now[0] - 3600)
+        self.assertEqual(round(self.p.occ_quiet()[0]), 30)      # from the doubt, not from the hour-old vacancy
+
+    def test_a_real_restart_drops_the_persisted_clock(self):
+        va = self.va
+        stale = self.now[0] - 13 * 3600
+        self.p.D.update(occ_quiet_since=stale, occ_quiet_floor=0)
+        self.p.save()                                          # what the earlier process left on disk
+        g = dict(self.p.g, DATA=self.tmp)
+        (self.tmp / "vacuum_auto.json").write_text(self.p.path.read_text())
+        p = va.Pilot(g)                                        # the real start-up path
+        va.OCC = {"sensor": TRACKER, "floor": "downstairs"}    # Pilot() re-ran configure() from the example house
+        self.assertIsNone(p.D["occ_quiet_since"])
+        self.assertEqual(p.session_started, self.now[0])
+        self.floor("vacant", since=self.now[0] - 3600)
+        self.now[0] += 30
+        self.assertEqual(round(p.quiet_for()[0]), 30)          # counts from start-up, never from the stale clock
+
+    def test_an_explicit_clean_now_still_goes_at_once(self):
+        self.floor("occupied", rooms=["kitchen"])
+        self.tick(30)
+        result = self.p.button_request({"gesture": "map_now_on", "rooms": ["Kitchen"], "request_id": "now-1"})
+        self.assertTrue(result.get("ok", True))
+        self.assertIn("script.vacuum_clean_rooms", self.tick(30))
+
+
+class UpstairsVacancyClock(unittest.TestCase):
+    """The upstairs planner runs its own copy of the same module."""
+    setUp = up.Upstairs.setUp
+    tearDown = up.Upstairs.tearDown
+    S = up.Upstairs.S
+    occ = up.Upstairs.occ
+    tick = up.Upstairs.tick
+
+    def vacant_since(self, since):
+        self.occ({})
+        self.H[up.OCC]["attributes"]["floors"]["upstairs"]["since"] = since
+
+    def launched(self, calls):
+        return any(c[0] == "script.vacuum_clean_rooms" for c in calls)
+
+    def test_a_clock_latched_before_an_occupied_spell_does_not_start_the_next_vacancy_at_once(self):
+        self.vacant_since(self.now[0] - 3600)
+        self.S("sensor.up_battery", "20")
+        self.tick()
+        self.assertIsNotNone(self.p.D.get("occ_quiet_since"))
+        self.S("sensor.up_battery", "100")
+        self.occ({"bedroom": "occupied"})
+        for _ in range(3):
+            self.assertFalse(self.launched(self.tick()))
+        left = self.now[0]
+        self.vacant_since(left)
+        self.assertFalse(self.launched(self.tick()))          # was: started with an hour of "quiet"
+        self.now[0] = left + self.va.START_QUIET_S + 30
+        self.vacant_since(left)
+        self.assertTrue(self.launched(self.tick()))
 
 
 if __name__ == "__main__":

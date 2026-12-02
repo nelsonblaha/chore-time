@@ -261,6 +261,9 @@ class Pilot:
         self.last_pub = None
         self.last_pause_pub = None
         g.setdefault("VACUUM_PLANNERS", {})[self.floor] = self
+        # ha 14822: a vacancy clock from an earlier process saw nothing of the time this one was not running
+        self.session_started = time.time()
+        self.D["occ_quiet_since"] = None
         if not self.D["visits"] and not self.room_cleaning_sensor:
             self.backfill()
 
@@ -1207,23 +1210,61 @@ class Pilot:
         self.save()
         return result
 
+    def vacancy_doubt(self):
+        """ha 14822: what says someone is, or may be, on this floor or crossing onto it, other than plain motion on an
+        approach sensor (those also see people moving about the floor above). Checked on every tick, before any pause
+        signal can short-circuit it: the floor occupied, uncertain or unknown, a stale tracker, someone on the stairs
+        rooms, an approach sensor that cannot see, or an entry door standing open."""
+        who, _ = self.occ_presence()
+        if who:
+            return who
+        rooms = (self.get(OCC["sensor"]).get("attributes") or {}).get("rooms") or {}
+        for room in sorted(APPROACH_ROOMS):
+            state = (rooms.get(room) or {}).get("state")
+            if state not in (None, "clear", "vacant"):
+                return "stairs/approach room %s is %s" % (room, state)
+        for entity in sorted(APPROACH_SENSORS):
+            if self.get(entity).get("state") in (None, "unknown", "unavailable"):
+                return "stairs/approach sensor unavailable (%s)" % entity
+        for entity in sorted(ENTRY_DOORS):
+            if self.get(entity).get("state") == "on":
+                return "entry door open (%s)" % entity
+        return None
+
+    def refresh_vacancy_clock(self, now):
+        """ha 14821/14822: restart the vacancy clock on any doubt, then keep it on the current vacancy episode."""
+        why = self.vacancy_doubt()
+        if why:
+            if self.D.get("occ_quiet_since"):
+                self.log("vacancy_clock_restarted", why=why, quiet_min=round((now - self.D["occ_quiet_since"]) / 60))
+            self.D.update(occ_quiet_since=None, occ_quiet_floor=now)
+        else:
+            self.occ_quiet()
+
     def occ_quiet(self):
+        """(seconds the floor has been quiet, source). The clock counts from the tracker's current vacancy ("since"),
+        and never from before the last doubt (refresh_vacancy_clock) or this process's start: a clock latched at an
+        earlier vacancy, or kept across a restart, is not evidence about the time in between (ha 14821/14822)."""
         now = time.time()
         who, _ = self.occ_presence()
         if who:
-            self.D["occ_quiet_since"] = None
+            self.D.update(occ_quiet_since=None, occ_quiet_floor=now)
             return 0, who
         fl = ((self.get(OCC["sensor"]).get("attributes") or {}).get("floors") or {}).get(OCC["floor"]) or {}
         since = fl.get("since") if fl.get("state") == "vacant" else None
         since = float(since) if isinstance(since, (int, float)) and since <= now else None
         latched = self.D.get("occ_quiet_since")
         if not latched:
-            self.D["occ_quiet_since"] = now if since is None else since
+            start = now if since is None else since
         elif since is not None and since > latched and self.D.get("phase") == "idle":
-            # ha 14821: the tracker's current vacancy began after the latched one, so someone was on the floor in
-            # between (perhaps between two idle ticks). A start counts from the current vacancy. During a run the
-            # pause handling owns this clock and robot-tripped sensors may move the tracker's since.
-            self.D["occ_quiet_since"] = since
+            # The tracker's current vacancy began after the latched one, so someone was on the floor in between
+            # (perhaps between two ticks). Only an idle start follows it: once a run has begun the robot's own trips
+            # can move the tracker's since, and the pause/resume handling keeps owning that clock.
+            start = since
+        else:
+            start = latched
+        floor = max(float(self.D.get("occ_quiet_floor") or 0), float(getattr(self, "session_started", 0) or 0))
+        self.D["occ_quiet_since"] = max(start, floor) if floor <= now else start
         return now - self.D["occ_quiet_since"], "presence tracker"
 
     def start_quiet_s(self, now=None):
@@ -2350,7 +2391,7 @@ class Pilot:
             # occ_quiet() ran while someone was there, and the idle tick skips it whenever a presence pause is up. A
             # clock latched at an earlier vacancy then survived a whole occupied morning, and the next vacancy started
             # a run at once (12-01 17:23 with 109 "quiet" minutes, 12-02 10:34 with 819).
-            self.occ_quiet()
+            self.refresh_vacancy_clock(now)
         st_ = self.get(STATUS).get("state") if STATUS else None
         if st_ in HANDS_OFF:   # e.g. mapping the floor: no command of any kind (no pause, dock, fan, voice, start)
             pause_signal = self.presence_pause(now)
