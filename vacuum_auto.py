@@ -1212,10 +1212,17 @@ class Pilot:
         if who:
             self.D["occ_quiet_since"] = None
             return 0, who
-        if not self.D.get("occ_quiet_since"):
-            fl = ((self.get(OCC["sensor"]).get("attributes") or {}).get("floors") or {}).get(OCC["floor"]) or {}
-            since = fl.get("since") if fl.get("state") == "vacant" else None
-            self.D["occ_quiet_since"] = float(since) if isinstance(since, (int, float)) and since <= now else now
+        fl = ((self.get(OCC["sensor"]).get("attributes") or {}).get("floors") or {}).get(OCC["floor"]) or {}
+        since = fl.get("since") if fl.get("state") == "vacant" else None
+        since = float(since) if isinstance(since, (int, float)) and since <= now else None
+        latched = self.D.get("occ_quiet_since")
+        if not latched:
+            self.D["occ_quiet_since"] = now if since is None else since
+        elif since is not None and since > latched and self.D.get("phase") == "idle":
+            # ha 14821: the tracker's current vacancy began after the latched one, so someone was on the floor in
+            # between (perhaps between two idle ticks). A start counts from the current vacancy. During a run the
+            # pause handling owns this clock and robot-tripped sensors may move the tracker's since.
+            self.D["occ_quiet_since"] = since
         return now - self.D["occ_quiet_since"], "presence tracker"
 
     def quiet_for(self, exclude=(), held=True):
@@ -2314,6 +2321,12 @@ class Pilot:
     def tick(self):
         now = time.time()
         D = self.D
+        if OCC:
+            # ha 14821: keep the floor's vacancy clock current on every tick. It used to be cleared only when
+            # occ_quiet() ran while someone was there, and the idle tick skips it whenever a presence pause is up. A
+            # clock latched at an earlier vacancy then survived a whole occupied morning, and the next vacancy started
+            # a run at once (12-01 17:23 with 109 "quiet" minutes, 12-02 10:34 with 819).
+            self.occ_quiet()
         st_ = self.get(STATUS).get("state") if STATUS else None
         if st_ in HANDS_OFF:   # e.g. mapping the floor: no command of any kind (no pause, dock, fan, voice, start)
             pause_signal = self.presence_pause(now)
