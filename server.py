@@ -47,6 +47,8 @@ HA = HOUSE.get("home_assistant") or {}   # empty = no Home Assistant: TV locks, 
 REWARD_BLOCK_CACHE = {"ts": 0, "value": {"on": False, "items": []}}
 PACKING_PROGRESS_FILE = DATA / "packing_progress.json"
 PACKING_LOCK = threading.Lock()
+FORGOTTEN_ROOM_JOBS_FILE = DATA / "forgotten_room_jobs.json"
+FORGOTTEN_ROOM_JOB_S = 2 * 3600
 
 
 def packing_config():
@@ -8509,6 +8511,103 @@ _LIGHTS = HOUSE.get("lights") or {}
 CHORE_ROOMS = {k: (v.get("modes") or [], v.get("covers") or []) for k, v in (_LIGHTS.get("chore_rooms") or {}).items()}
 
 
+def room_activity_sensor(house=None):
+    """The retained room tracker shared by the floor planners, if this home has one."""
+    house = HOUSE if house is None else house
+    sections = [house.get("vacuum") or {}] + [house.get(k) or {} for k in house.get("vacuum_more") or []]
+    return next(((section.get("occupancy") or {}).get("sensor") for section in sections
+                 if (section.get("occupancy") or {}).get("sensor")), None)
+
+
+def chore_activity_spaces(chore, house=None, chores=None):
+    """Floor-plan spaces where motion plausibly means this room chore is still being done."""
+    house = HOUSE if house is None else house
+    chores = {x["id"]: x for x in cfg()["chores"]} if chores is None else chores
+    ids, pending = {chore}, [chore]
+    while pending:
+        row = chores.get(pending.pop()) or {}
+        for child in row.get("bundle") or []:
+            if child not in ids:
+                ids.add(child)
+                pending.append(child)
+    return sorted(space["id"] for space in house.get("tidy_spaces") or []
+                  if ids.intersection(space.get("chores") or []))
+
+
+def forgotten_room_jobs_step(state, tracker, saved_jobs, now=None, house=None, chores=None):
+    """Return updated inactivity clocks and automatic abandon events.
+
+    Any retained activity in any mapped room is plausible work. Unknown, stale, or missing room evidence resets the
+    clock instead of erasing a real job. Only active work is considered; a child explicitly saving work for later is
+    left alone.
+    """
+    now = time.time() if now is None else float(now)
+    attrs = (tracker or {}).get("attributes") or {}
+    observed, valid = attrs.get("observed_at"), attrs.get("valid_until")
+    source_ok = ((tracker or {}).get("state") == "ok" and attrs.get("roster_complete") is True
+                 and all(type(x) in (int, float) and math.isfinite(x) for x in (observed, valid))
+                 and now - 120 <= observed <= now < valid <= observed + 120)
+    rooms = attrs.get("rooms") if isinstance(attrs.get("rooms"), dict) else {}
+    next_jobs, abandoned, seen = {}, [], set()
+    for kid, job in (state.get("active") or {}).items():
+        team = sorted(set(job.get("team") or [kid]))
+        started = float(job.get("ts") or now)
+        key = "%s|%.3f|%s" % (job.get("chore"), started, ",".join(team))
+        if key in seen:
+            continue
+        seen.add(key)
+        spaces = chore_activity_spaces(job.get("chore"), house, chores)
+        if not spaces:
+            continue
+        prior = saved_jobs.get(key) if isinstance(saved_jobs.get(key), dict) else {}
+        last = float(prior.get("last_plausible_at") or now)  # first deployment gives already-running jobs a fair clock
+        uncertain = not source_ok
+        if source_ok:
+            for space in spaces:
+                room = rooms.get(space)
+                room_valid = (room or {}).get("valid_until")
+                if (not isinstance(room, dict) or room.get("state") in (None, "unknown", "unavailable")
+                        or type(room_valid) not in (int, float) or not math.isfinite(room_valid)
+                        or room_valid <= now):
+                    uncertain = True
+                    continue
+                if room.get("state") in ("occupied", "still"):
+                    last = now
+                evidence = room.get("last_evidence_at")
+                if type(evidence) in (int, float) and math.isfinite(evidence) and started <= evidence <= now:
+                    last = max(last, float(evidence))
+        if uncertain:
+            last = now
+        if not uncertain and now - last >= FORGOTTEN_ROOM_JOB_S:
+            abandoned.append({"type": "abandon", "kid": team[0], "chore": job.get("chore"), "team": team,
+                              "by": "system", "automatic": True, "reason": "no room motion for two hours",
+                              "minutes": round((now - started) / 60),
+                              "spaces": spaces, "last_motion_at": last})
+        else:
+            next_jobs[key] = {"chore": job.get("chore"), "team": team, "started_at": started,
+                              "spaces": spaces, "last_plausible_at": last}
+    return next_jobs, abandoned
+
+
+def watch_forgotten_room_jobs():
+    sensor, tok = room_activity_sensor(), ha_token()
+    while True:
+        try:
+            saved = load_private_json(FORGOTTEN_ROOM_JOBS_FILE, {"jobs": {}})
+            jobs, abandoned = forgotten_room_jobs_step(derive(), ha_get(sensor, tok), saved.get("jobs") or {})
+            for event in abandoned:
+                row = append(event)
+                ilog({"src": "chore", "action": "auto_abandon_no_motion", "event": row["id"],
+                      "chore": row["chore"], "team": row["team"], "spaces": row["spaces"]})
+            if jobs != (saved.get("jobs") or {}):
+                save_private_json(FORGOTTEN_ROOM_JOBS_FILE, {"jobs": jobs, "updated_at": time.time()})
+            if abandoned:
+                push_state_sensor()
+        except Exception as ex:  # noqa: BLE001
+            print("forgotten room job watcher error", ex, flush=True)
+        time.sleep(60)
+
+
 def chore_rooms_for(cid):
     if cid in CHORE_ROOMS:
         return CHORE_ROOMS[cid]
@@ -9276,6 +9375,8 @@ def start_modules():
                     go("robot-camera-" + camera, robot_camera.run, globals(), camera, cc["visual_robot"])
         if (HOUSE.get("vacuum_help") or {}).get("robots"):
             go("vacuum-help", vacuum_help.run, globals())   # hero jobs: rescue a stuck robot, change its water
+        if room_activity_sensor():
+            go("forgotten-room-jobs", watch_forgotten_room_jobs)
     if GROCY.get("url"):
         go("grocy-chores", watch_grocy_chores)
         import house_tasks

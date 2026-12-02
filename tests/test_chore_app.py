@@ -1377,6 +1377,56 @@ class SharedVsExclusive(Case):
         self.assertEqual(code, 409, r)
 
 
+class ForgottenRoomJobs(unittest.TestCase):
+    HOUSE = {"tidy_spaces": [{"id": "kids_office", "chores": ["office"]}]}
+    CHORES = {"office": {"id": "office"}}
+
+    def tracker(self, now, room="clear", evidence=None, fresh=True):
+        row = {"state": room, "valid_until": now + 90}
+        if evidence is not None:
+            row["last_evidence_at"] = evidence
+        return {"state": "ok", "attributes": {"observed_at": now, "valid_until": now + (90 if fresh else -1),
+                "roster_complete": True, "rooms": {"kids_office": row}}}
+
+    def step(self, now, saved=None, room="clear", evidence=None, fresh=True):
+        state = {"active": {"max": {"chore": "office", "ts": 100, "team": ["max"]}}, "paused": {}}
+        return self.s.forgotten_room_jobs_step(state, self.tracker(now, room, evidence, fresh), saved or {},
+                                                now, self.HOUSE, self.CHORES)
+
+    def setUp(self):
+        self.app = App()
+        self.s = self.app.s
+
+    def tearDown(self):
+        self.app.close()
+
+    def test_two_clear_hours_abandons_as_if_the_job_never_started(self):
+        jobs, abandoned = self.step(200)
+        self.assertFalse(abandoned)
+        jobs, abandoned = self.step(200 + 2 * 3600, jobs)
+        self.assertEqual(len(abandoned), 1)
+        self.assertEqual((abandoned[0]["type"], abandoned[0]["reason"]),
+                         ("abandon", "no room motion for two hours"))
+        self.assertEqual(jobs, {})
+
+    def test_any_room_motion_resets_the_two_hour_clock(self):
+        jobs, _ = self.step(200)
+        jobs, abandoned = self.step(200 + 7190, jobs, evidence=200 + 7180)
+        self.assertFalse(abandoned)
+        jobs, abandoned = self.step(200 + 7180 + 7199, jobs)
+        self.assertFalse(abandoned)
+        _, abandoned = self.step(200 + 7180 + 7200, jobs)
+        self.assertEqual(len(abandoned), 1)
+
+    def test_occupied_or_unavailable_room_evidence_never_erases_work(self):
+        jobs, _ = self.step(200)
+        jobs, abandoned = self.step(200 + 3 * 3600, jobs, room="occupied")
+        self.assertFalse(abandoned)
+        jobs, abandoned = self.step(200 + 6 * 3600, jobs, fresh=False)
+        self.assertFalse(abandoned)
+        self.assertEqual(next(iter(jobs.values()))["last_plausible_at"], 200 + 6 * 3600)
+
+
 class SoundSettings(Case):
     def test_login_response_keeps_per_child_news_acknowledgements(self):
         version = "news-shown-once"
