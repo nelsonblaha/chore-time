@@ -130,11 +130,11 @@ class Upstairs(unittest.TestCase):
                          ("select.up_mode", "smart_mode", "smart_mode"))
         self.assertFalse([c for c in calls if c[0] in ("select.select_option", "vacuum.set_fan_speed")])
 
-    def test_fresh_settled_elsewhere_starts_upstairs_after_five_measured_minutes(self):
-        self.settled_elsewhere(301)
+    def test_fresh_settled_elsewhere_starts_upstairs_after_ten_measured_minutes(self):
+        self.settled_elsewhere(601)
         calls = self.tick(30)
         self.assertTrue(any(service == "script.vacuum_clean_rooms" for service, _ in calls))
-        self.assertEqual(self.p.start_quiet_s(self.now[0]), 5 * 60)
+        self.assertEqual(self.p.start_quiet_s(self.now[0]), 10 * 60)
 
     def test_ambiguous_upstairs_state_with_settled_field_fails_closed(self):
         self.settled_elsewhere(10 * 60)

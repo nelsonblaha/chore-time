@@ -80,19 +80,19 @@ class VacancyClock(unittest.TestCase):
         self.floor("vacant", since=self.now[0] - 30 * 60)
         self.assertTrue(self.started(self.tick(30)))
 
-    def test_fresh_settled_elsewhere_uses_five_minutes_of_measured_vacancy(self):
-        self.floor("vacant", since=self.now[0] - 301, settled=self.now[0] - 121, valid_s=90)
-        self.assertEqual(self.p.start_quiet_s(self.now[0]), 5 * 60)
+    def test_fresh_settled_elsewhere_uses_ten_minutes_of_measured_vacancy(self):
+        self.floor("vacant", since=self.now[0] - 601, settled=self.now[0] - 121, valid_s=90)
+        self.assertEqual(self.p.start_quiet_s(self.now[0]), 10 * 60)
         self.assertTrue(self.started(self.tick(30)))
 
     def test_settled_timestamp_never_supplies_missing_vacancy_time(self):
         self.floor("vacant", since=self.now[0] - 60, settled=self.now[0] - 3600, valid_s=90)
-        self.assertEqual(self.p.start_quiet_s(self.now[0]), 5 * 60)
+        self.assertEqual(self.p.start_quiet_s(self.now[0]), 10 * 60)
         self.assertFalse(self.started(self.tick(30)))
         self.assertLess(self.p.quiet_for()[0], 120)
         published = self.posts[-1][2]
-        self.assertEqual(published["start_quiet_min"], 5)
-        self.assertEqual(published["quiet_min"], 2)  # the measured clock remains visible, not rewritten to five
+        self.assertEqual(published["start_quiet_min"], 10)
+        self.assertEqual(published["quiet_min"], 2)  # the measured clock remains visible, not rewritten to ten
 
     def test_missing_malformed_future_or_stale_signal_falls_back_to_twenty_minutes(self):
         cases = (
@@ -109,9 +109,9 @@ class VacancyClock(unittest.TestCase):
                 self.assertEqual(self.p.start_quiet_s(self.now[0]), 20 * 60)
 
     def test_settled_evidence_revoked_at_the_dispatch_edge_does_not_start(self):
-        self.floor("vacant", since=self.now[0] - 350,
+        self.floor("vacant", since=self.now[0] - 650,
                    settled=self.now[0] - 121, valid_s=90)
-        with patch.object(self.p, "start_quiet_s", side_effect=[5 * 60, 20 * 60]):
+        with patch.object(self.p, "start_quiet_s", side_effect=[10 * 60, 20 * 60]):
             self.assertFalse(self.started(self.tick(0)))
 
     def test_recent_entry_still_restarts_the_measured_quiet_window(self):

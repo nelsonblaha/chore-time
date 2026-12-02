@@ -188,7 +188,7 @@ APPROACH_SENSORS = set()  # first hints someone could be approaching this floor;
 APPROACH_ROOMS = set()    # presence-tracker rooms on stairs/landing, even when not assigned to this floor
 PATH_WINDOW_S = 90      # 2+ different non-robot rooms tripping within this = someone walking through
 START_QUIET_S = 20 * 60      # Q6
-SETTLED_ELSEWHERE_QUIET_S = 5 * 60  # positive fresh whole-floor placement may shorten only pre-start admission
+SETTLED_ELSEWHERE_QUIET_S = 10 * 60  # positive fresh whole-floor placement may shorten only pre-start admission
 SCHEDULE = {}   # segment -> {"nightly_after": "19:00", "needs_dinner": bool, "every_h": N}
 EVERY_H = 72    # every other segment: at least this often
 DINNER = {}     # {"sensor": dining motion, "from": "16:30", "until": "20:30", "min_on_min": 15}
@@ -2553,7 +2553,7 @@ class Pilot:
                 elif now - D.get("pinned_at", 0) < PIN_SETTLE_S:
                     info["why"] = "letting the robot's map settle"
                 elif not remote_run and q < START_QUIET_S and self.start_quiet_s(time.time()) > q:
-                    # Re-read at the actual dispatch edge. A five-minute admission cannot survive a stale or revoked
+                    # Re-read at the actual dispatch edge. A shortened admission cannot survive a stale or revoked
                     # settled-elsewhere attestation, while a room-level request keeps its independent exception.
                     info["why"] = "waiting for sustained vacancy: the occupants are moving again"
                 else:
