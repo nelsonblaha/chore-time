@@ -98,6 +98,11 @@ class Upstairs(unittest.TestCase):
         self.S(OCC, "ok", valid_until=self.now[0] + (90 if fresh else -10), roster_complete=roster,
                floors={"upstairs": {"state": floor or ("occupied" if who else "vacant"), "rooms": ROOMS}}, rooms=rooms)
 
+    def settled_elsewhere(self, vacancy_s, settled_s=120):
+        floor = self.H[OCC]["attributes"]["floors"]["upstairs"]
+        floor.update(state="vacant", since=self.now[0] - vacancy_s,
+                     settled_elsewhere_since=self.now[0] - settled_s)
+
     def tick(self, dt=30):
         self.now[0] += dt
         if self.H[OCC]["attributes"]["valid_until"] > self.now[0] - dt:   # a live tracker keeps its lease
@@ -123,6 +128,19 @@ class Upstairs(unittest.TestCase):
         self.assertEqual((launch["mode_select"], launch["cleaning_mode"], launch["fan_speed"]),
                          ("select.up_mode", "smart_mode", "smart_mode"))
         self.assertFalse([c for c in calls if c[0] in ("select.select_option", "vacuum.set_fan_speed")])
+
+    def test_fresh_settled_elsewhere_starts_upstairs_after_five_measured_minutes(self):
+        self.settled_elsewhere(301)
+        calls = self.tick(30)
+        self.assertTrue(any(service == "script.vacuum_clean_rooms" for service, _ in calls))
+        self.assertEqual(self.p.start_quiet_s(self.now[0]), 5 * 60)
+
+    def test_ambiguous_upstairs_state_with_settled_field_fails_closed(self):
+        self.settled_elsewhere(10 * 60)
+        self.H[OCC]["attributes"]["floors"]["upstairs"]["state"] = "unknown"
+        self.assertEqual(self.p.start_quiet_s(self.now[0]), 20 * 60)
+        calls = self.tick(30)
+        self.assertFalse(any(service == "script.vacuum_clean_rooms" for service, _ in calls))
 
     def enable_power_policy(self, vacant):
         self.va.configure(dict(UP, full_power_vacancy="sensor.house"))

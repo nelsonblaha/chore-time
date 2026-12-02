@@ -188,6 +188,7 @@ APPROACH_SENSORS = set()  # first hints someone could be approaching this floor;
 APPROACH_ROOMS = set()    # presence-tracker rooms on stairs/landing, even when not assigned to this floor
 PATH_WINDOW_S = 90      # 2+ different non-robot rooms tripping within this = someone walking through
 START_QUIET_S = 20 * 60      # Q6
+SETTLED_ELSEWHERE_QUIET_S = 5 * 60  # positive fresh whole-floor placement may shorten only pre-start admission
 SCHEDULE = {}   # segment -> {"nightly_after": "19:00", "needs_dinner": bool, "every_h": N}
 EVERY_H = 72    # every other segment: at least this often
 DINNER = {}     # {"sensor": dining motion, "from": "16:30", "until": "20:30", "min_on_min": 15}
@@ -1224,6 +1225,29 @@ class Pilot:
             # pause handling owns this clock and robot-tripped sensors may move the tracker's since.
             self.D["occ_quiet_since"] = since
         return now - self.D["occ_quiet_since"], "presence tracker"
+
+    def start_quiet_s(self, now=None):
+        """Required measured floor vacancy for an ordinary automatic start.
+
+        HA may positively attest that everybody has settled on the other floor.  That fact only selects the shorter
+        threshold; elapsed time still comes exclusively from occ_quiet()'s current-vacancy clock.  Missing, stale,
+        malformed, ambiguous or occupied telemetry therefore falls back to the ordinary 20-minute rule.
+        """
+        if not OCC:
+            return START_QUIET_S
+        now = time.time() if now is None else now
+        tracker = self.get(OCC["sensor"])
+        attrs = tracker.get("attributes") or {}
+        valid_until = attrs.get("valid_until")
+        fresh = tracker.get("state") == "ok" and attrs.get("roster_complete") is True \
+            and type(valid_until) in (int, float) and math.isfinite(valid_until) \
+            and now < valid_until <= now + 120
+        floor = (attrs.get("floors") or {}).get(OCC.get("floor")) or {}
+        settled = floor.get("settled_elsewhere_since")
+        positive = type(settled) in (int, float) and math.isfinite(settled) and 0 < settled <= now
+        if fresh and floor.get("state") == "vacant" and positive:
+            return SETTLED_ELSEWHERE_QUIET_S
+        return START_QUIET_S
 
     def quiet_for(self, exclude=(), held=True):
         """seconds since the last person evidence downstairs (0 = someone there now), and its source.
@@ -2426,13 +2450,16 @@ class Pilot:
                 info["eligible"] = rooms
                 q, who = ((0, pause_signal["reason"]) if pause_signal else self.quiet_for()) if rooms else (None, None)
                 info["quiet_min"] = None if q is None else round(min(q, 99 * 3600) / 60)
+                start_quiet = self.start_quiet_s(now) if rooms else START_QUIET_S
+                if rooms:
+                    info["start_quiet_min"] = start_quiet // 60
                 # on another map: the clean script loads ours first (the robot is switched to the right map automatically)
                 ok_robot = vs == "docked" and (incl != "on" or self.leftover(vs, incl, now)) and \
                     (not BATTERY or float(self.get(BATTERY).get("state") or 0) >= 50) and (not ERROR or self.get(ERROR).get("state") in ("none", None))
                 reqs = self.room_requests()
                 remote_run = False
                 remote_wait = None
-                if rooms and (q is None or q < START_QUIET_S) and ROOM_LEVEL_REQUESTS:
+                if rooms and (q is None or q < start_quiet) and ROOM_LEVEL_REQUESTS:
                     requested = [seg for seg in rooms if seg in reqs]
                     entry_risk = self.request_entry_risk(now) if requested else None
                     clearances = [] if entry_risk else [
@@ -2443,8 +2470,9 @@ class Pilot:
                         # Only explicit requests may use room-level clearance. Scheduled/due rooms remain behind the
                         # whole-floor vacancy rule, and one-at-a-time grouping permits a fresh check before each room.
                         rooms, remote_run, q, who = ready, True, START_QUIET_S, "requested room clearance"
+                        start_quiet = START_QUIET_S
                         info.update(eligible=rooms, quiet_min=START_QUIET_S // 60,
-                                    request_clearance="room-level")
+                                    start_quiet_min=START_QUIET_S // 60, request_clearance="room-level")
                     elif clearances:
                         remote_wait = next((clearance["why"] for _, clearance in clearances
                                             if not clearance.get("allowed")), clearances[0][1]["why"])
@@ -2460,6 +2488,8 @@ class Pilot:
                     info["eligible"], info["explore"] = rooms, True
                     q, who = self.quiet_for()
                     info["quiet_min"] = None if q is None else round(min(q, 99 * 3600) / 60)
+                    start_quiet = self.start_quiet_s(now)
+                    info["start_quiet_min"] = start_quiet // 60
                 tag = "🔍 tidiness check of %s (the robot explores it; if it gets stuck the kids rescue it): " % ", ".join(pr) if pr else ""
                 if not rooms:
                     info.setdefault("why", "nothing due: every room is cleaned, blocked or not asked for")
@@ -2471,10 +2501,10 @@ class Pilot:
                     last = (D["runs"] or [{}])[-1].get("why", "")
                     info["why"] = "not starting before %s: the last %d start(s) failed (%s)" % (
                         hm(D["backoff_until"]), D.get("fail_streak", 0), last)
-                elif q is None or q < START_QUIET_S:
+                elif q is None or q < start_quiet:
                     info["why"] = tag + (("waiting for requested-room clearance: " + remote_wait) if remote_wait else
                         ("waiting for %s to be empty: quiet %d of %d minutes%s" % (
-                        FLOOR, (q or 0) // 60, START_QUIET_S // 60, " (%s)" % self.who_text(who) if who else "")) if q is not None \
+                        FLOOR, (q or 0) // 60, start_quiet // 60, " (%s)" % self.who_text(who) if who else "")) if q is not None \
                         else "waiting: can't tell whether %s is empty" % FLOOR)
                 elif now - D.get("last_attempt", 0) <= RETRY_S:
                     info["why"] = "waiting to retry at %s" % hm(D["last_attempt"] + RETRY_S)

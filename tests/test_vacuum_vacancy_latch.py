@@ -7,6 +7,8 @@ morning therefore left the old clock in place."""
 import unittest
 
 import test_chore_app as fixture
+from entry_edges import entry_edges
+from test_vacuum_entry_edges import event
 
 TRACKER = "sensor.downstairs_people"
 
@@ -20,11 +22,13 @@ class VacancyClock(unittest.TestCase):
         fixture.Vacuum.setUp(self)
         self.va.OCC = {"sensor": TRACKER, "floor": "downstairs"}
 
-    def floor(self, state, since=None, rooms=()):
+    def floor(self, state, since=None, rooms=(), settled=None, valid_s=7200, roster=True):
         downstairs = {"state": state, "rooms": list(rooms)}
         if since is not None:
             downstairs["since"] = since
-        self.S(TRACKER, "ok", valid_until=self.now[0] + 7200, roster_complete=True,
+        if settled is not None:
+            downstairs["settled_elsewhere_since"] = settled
+        self.S(TRACKER, "ok", valid_until=self.now[0] + valid_s, roster_complete=roster,
                floors={"downstairs": downstairs},
                rooms={room: {"state": "occupied", "people": ["Jordan"], "since": self.now[0]} for room in rooms})
 
@@ -73,6 +77,47 @@ class VacancyClock(unittest.TestCase):
     def test_a_long_genuine_vacancy_starts_at_once(self):
         self.floor("vacant", since=self.now[0] - 30 * 60)
         self.assertTrue(self.started(self.tick(30)))
+
+    def test_fresh_settled_elsewhere_uses_five_minutes_of_measured_vacancy(self):
+        self.floor("vacant", since=self.now[0] - 301, settled=self.now[0] - 121, valid_s=90)
+        self.assertEqual(self.p.start_quiet_s(self.now[0]), 5 * 60)
+        self.assertTrue(self.started(self.tick(30)))
+
+    def test_settled_timestamp_never_supplies_missing_vacancy_time(self):
+        self.floor("vacant", since=self.now[0] - 60, settled=self.now[0] - 3600, valid_s=90)
+        self.assertEqual(self.p.start_quiet_s(self.now[0]), 5 * 60)
+        self.assertFalse(self.started(self.tick(30)))
+        self.assertLess(self.p.quiet_for()[0], 120)
+        published = self.posts[-1][2]
+        self.assertEqual(published["start_quiet_min"], 5)
+        self.assertEqual(published["quiet_min"], 2)  # the measured clock remains visible, not rewritten to five
+
+    def test_missing_malformed_future_or_stale_signal_falls_back_to_twenty_minutes(self):
+        cases = (
+            (None, 90, True),
+            ("yesterday", 90, True),
+            (self.now[0] + 1, 90, True),
+            (self.now[0] - 121, -1, True),
+            (self.now[0] - 121, 90, False),
+        )
+        for settled, valid_s, roster in cases:
+            with self.subTest(settled=settled, valid_s=valid_s, roster=roster):
+                self.floor("vacant", since=self.now[0] - 10 * 60, settled=settled,
+                           valid_s=valid_s, roster=roster)
+                self.assertEqual(self.p.start_quiet_s(self.now[0]), 20 * 60)
+
+    def test_recent_entry_still_restarts_the_measured_quiet_window(self):
+        self.va.ENTRY_DOORS = {"binary_sensor.door"}
+        entry_edges.edges.clear()
+        self.addCleanup(entry_edges.edges.clear)
+        self.floor("vacant", since=self.now[0] - 10 * 60,
+                   settled=self.now[0] - 121, valid_s=90)
+        entry_edges.record(event("binary_sensor.door", self.now[0] - 4), self.va.ENTRY_DOORS, self.now[0])
+        self.S("binary_sensor.door", "off")
+        self.assertFalse(self.started(self.tick(30)))
+        quiet, source = self.p.quiet_for()
+        self.assertLess(quiet, 60)
+        self.assertEqual(source, "binary_sensor.door")
 
     def test_during_a_run_the_trackers_later_since_does_not_restart_the_between_group_clock(self):
         self.p.D.update(phase="running", occ_quiet_since=self.now[0] - 600)
