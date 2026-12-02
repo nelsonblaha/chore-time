@@ -85,6 +85,10 @@ class VacancyClock(unittest.TestCase):
         self.assertEqual(self.p.start_quiet_s(self.now[0]), 10 * 60)
         self.assertTrue(self.started(self.tick(30)))
 
+    def test_five_minutes_is_too_soon_even_with_a_sustained_stay(self):
+        self.floor("vacant", since=self.now[0] - 305, settled=self.now[0] - 130, valid_s=90)
+        self.assertFalse(self.started(self.tick(30)))
+
     def test_settled_timestamp_never_supplies_missing_vacancy_time(self):
         self.floor("vacant", since=self.now[0] - 60, settled=self.now[0] - 3600, valid_s=90)
         self.assertEqual(self.p.start_quiet_s(self.now[0]), 10 * 60)
