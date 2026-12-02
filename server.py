@@ -11,6 +11,7 @@ Events (one JSON object per line):
 import hashlib
 import hmac
 import json
+import sys
 from tidy_spaces import space_states
 import stepped_jobs
 import ipaddress
@@ -5595,8 +5596,19 @@ class H(BaseHTTPRequestHandler):
                 target_ = next((x for x in c_["kids"] if x["id"] == kid_["id"]), None)
                 if not target_:
                     return self.send(404, {"error": "unknown kid"})
+                if target_.get("pin_hash") != kid_.get("pin_hash"):
+                    return self.send(409, {"error": "The PIN changed. Please start again."})
                 target_["pin_hash"] = new_hash_
                 save_cfg(c_)
+            phone_sync_ = os.environ.get("CHORE_PHONE_PIN_HOOK")
+            if phone_sync_ and not reset_ and not first_pin_:
+                try:
+                    subprocess.run([sys.executable, phone_sync_, "queue"], check=True, timeout=55,
+                                   input=json.dumps({"kid": kid_["id"], "old": b.get("current_pin"),
+                                                     "new": b.get("new_pin"), "revision": new_hash_}),
+                                   text=True, stderr=subprocess.DEVNULL)
+                except (OSError, subprocess.SubprocessError):
+                    print("Phone PIN queue unavailable; chore change saved.", flush=True)
             if reset_:
                 for row_ in ADULT_REQ.values():
                     if row_.get("purpose") == "pin_reset" and row_.get("kid") == kid_["id"] \
@@ -9277,5 +9289,9 @@ def start_modules():
 if __name__ == "__main__":
     demo_chore_time()
     mods = start_modules()
+    if os.environ.get("CHORE_PHONE_CONFIG"):
+        import phone_dashboard
+        phone_dashboard.start(os.environ["CHORE_PHONE_CONFIG"], H, HERE / "static/kids.html",
+                              state_for_display, issue_kid_session)
     print(f"Chore Time on :{PORT}, data {DATA}, modules: {', '.join(mods) or 'core only'}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
