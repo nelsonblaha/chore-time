@@ -65,6 +65,7 @@ PROGRESS = CLEAN_TIME = None
 EXPLORE = {}
 SEGMENTS = []
 SEG_ROOMS = {}   # segment -> floor-plan room ids it covers (house.json segments.<seg>.rooms)
+BUTTON_READY_SPACES = {}  # physical button source -> extra tidy-space ids it certifies on this floor
 SEG_CHORE = {}   # robot segment name -> chore whose passed tidy makes it eligible (others: never automatic)
 DOCK_SEGMENT = None
 TRANSIT = {}     # segment -> robot rooms every route from the dock to it must cross
@@ -134,6 +135,8 @@ def configure(v):
     SEGMENTS = list(v.get("segments") or {})   # every robot room gets the every_h goal
     global SEG_ROOMS
     SEG_ROOMS = {seg: list(x["rooms"]) for seg, x in (v.get("segments") or {}).items() if x.get("rooms")}
+    global BUTTON_READY_SPACES
+    BUTTON_READY_SPACES = v.get("button_ready_spaces") or {}
     DOCK_SEGMENT = v.get("dock_segment")
     TRANSIT = {seg: list(x.get("access_through") or []) for seg, x in (v.get("segments") or {}).items()
                if x.get("access_through")}
@@ -836,12 +839,19 @@ class Pilot:
                 rooms.append(seg)
         return rooms, False, skipped
 
-    def _remember_button_result(self, request_id, result, now=None):
+    def _remember_button_result(self, request_id, result, now=None, physical_clean=None):
         """Persist the complete reply so delivery retries cannot change a press into another action."""
         seen = self.D.setdefault("manual_seen", {})
         seen[request_id] = {"rooms": list(result.get("rooms") or []), "ts": now or time.time(),
                             "cancel": result.get("action") == "cancelled_and_docking",
                             "response": result}
+        if physical_clean is not None:
+            receipt = seen[request_id]
+            receipt["map_rooms"] = sorted(self.confirmed_map_rooms(physical_clean, result["rooms"]))
+            source = physical_clean.get("button_source")
+            if isinstance(source, str) and source in BUTTON_READY_SPACES:
+                receipt["button_source"] = source
+                receipt["extra_ready_spaces"] = list(BUTTON_READY_SPACES[source])
         for old, _ in sorted(seen.items(), key=lambda x: x[1].get("ts", 0))[:-200]:
             seen.pop(old, None)
 
@@ -1181,8 +1191,7 @@ class Pilot:
             result = {"ok": True, "action": "queued_when_vacant", "rooms": rooms,
                       "why": "queued for the next vacancy" +
                              ("; skipped " + ", ".join(skipped) if skipped else "")}
-            self._remember_button_result(request_id, result, now)
-            self.D["manual_seen"][request_id]["map_rooms"] = sorted(self.confirmed_map_rooms(body, rooms))
+            self._remember_button_result(request_id, result, now, physical_clean=body)
             self.log("physical_clean_when_vacant", request_id=request_id, gesture=gesture, rooms=rooms,
                      skipped=skipped)
             self.save()
@@ -1203,7 +1212,6 @@ class Pilot:
         self.log("manual_queued" if append_item else "manual_deduplicated", request_id=request_id,
                  gesture=gesture, rooms=rooms, queued=queue_rooms if append_item else [], already=already,
                  skipped=skipped, position=len(D["manual_queue"]))
-        self.save()
         behind = D.get("phase") != "idle" or self.get(VAC).get("state") not in ("docked", "idle", "charging") \
             or self.get(IN_CLEAN).get("state") == "on"
         why = ("queued whole floor" if whole_floor else "queued") if append_item else "already pending"
@@ -1214,7 +1222,7 @@ class Pilot:
         if skipped:
             why += "; skipped " + ", ".join(skipped)
         result = {"ok": True, "action": "clean_now_queued", "rooms": rooms, "why": why}
-        self._remember_button_result(request_id, result, now)
+        self._remember_button_result(request_id, result, now, physical_clean=body)
         self.save()
         return result
 

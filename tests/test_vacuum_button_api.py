@@ -139,6 +139,70 @@ class VacuumButtonApiTest(unittest.TestCase):
         row = self.app.s.derive()["tidy_spaces"]["left"]
         self.assertEqual((row["tidiness"], row["tidiness_rank"]), ("adult_inspected", 2))
 
+    def test_named_physical_source_certifies_extra_spaces_in_the_same_receipt(self):
+        fixture = self.room_planner("downstairs")
+        spaces = self.app.s.HOUSE["tidy_spaces"]
+        next(space for space in spaces if space["id"] == "other")["floor"] = "Downstairs"
+        next(space for space in spaces if space["id"] == "right")["floor"] = "Upstairs"
+        fixture.va.BUTTON_READY_SPACES = {"wall": ["other", "right"]}
+        for gesture in ("single", "double", "long"):
+            with self.subTest(gesture=gesture):
+                fixture.p.D.update(manual_queue=[], button_vacancy_requests={})
+                fixture.S(fixture.va.REQUESTS, "[]")
+                body = {"floor": "downstairs", "gesture": gesture, "rooms": ["Hall"],
+                        "button_source": "wall", "request_id": gesture}
+                with patch.object(fixture.p, "long_selection", return_value=(["Hall"], False, [])):
+                    for suffix, action in (("", "queued_when_vacant"), ("-again", "clean_now_queued")):
+                        press = dict(body, request_id=gesture + suffix)
+                        code, result = self.post(press, self.token)
+                        self.assertEqual((code, result["action"], result["rooms"]), (200, action, ["Hall"]))
+                        receipt = fixture.p.D["manual_seen"][press["request_id"]]
+                        events = [row for row in self.app.s.read_events() if row["request_id"] == press["request_id"]]
+                        self.assertEqual([(row["spaces"], row["button_source"], row["ts"]) for row in events],
+                                         [(["hall", "other"], "wall", receipt["ts"])])
+                        self.assertEqual(set(fixture.p.room_requests()), {"Hall"})
+                self.assertEqual([item["rooms"] for item in fixture.p.D["manual_queue"]], [["Hall"]])
+
+    def test_source_survives_failed_ledger_append_and_cannot_be_added_on_retry(self):
+        fixture = self.room_planner("downstairs")
+        self.app.s.HOUSE["tidy_spaces"][-1]["floor"] = "downstairs"
+        fixture.va.BUTTON_READY_SPACES = {"wall": ["other"]}
+        for original, retry in (("wall", "desk"), ("desk", "wall")):
+            with self.subTest(original=original):
+                body = {"floor": "downstairs", "gesture": "single", "rooms": ["Hall"],
+                        "button_source": original, "request_id": original}
+                with patch.object(self.app.s, "append", side_effect=OSError("storage down")):
+                    self.assertEqual(self.post(body, self.token)[0], 503)
+                fixture.p.D = json.loads(fixture.p.path.read_text())
+                with ThreadPoolExecutor(2) as pool:
+                    replies = list(pool.map(lambda _: self.post(dict(body, button_source=retry), self.token), range(2)))
+                self.assertTrue(all(code == 200 for code, _ in replies))
+                events = [ev for ev in self.app.s.read_events() if ev["request_id"] == original]
+                self.assertEqual([ev["spaces"] for ev in events], [["hall", "other"] if original == "wall" else ["hall"]])
+
+    def test_map_cancel_maintenance_refusal_and_unconfigured_floor_cannot_add_source_spaces(self):
+        fixture = self.room_planner("downstairs")
+        self.app.s.HOUSE["tidy_spaces"][-1]["floor"] = "Downstairs"
+        fixture.va.BUTTON_READY_SPACES = {"wall": ["other"]}
+        cases = [("map_vacant_on", ["Hall"], 200), ("map_vacant_off", ["Hall"], 200),
+                 ("map_now_on", ["Hall"], 200), ("map_now_off", ["Hall"], 200),
+                 ("maintenance_probe", [], 200), ("single", ["missing"], 400), ("cancel", [], 200)]
+        for gesture, rooms, expected in cases:
+            body = {"floor": "downstairs", "gesture": gesture, "request_id": gesture, "rooms": rooms,
+                    "button_source": "wall"}
+            if gesture in ("map_vacant_on", "map_now_on"):
+                body["map_room"] = "hall"
+            self.assertEqual(self.post(body, self.token)[0], expected)
+        self.assertEqual([ev["spaces"] for ev in self.app.s.read_events()], [["hall"], ["hall"]])
+        fixture.p.D["phase"] = "running"
+        code, result = self.post({"floor": "downstairs", "gesture": "single", "rooms": ["Hall"],
+                                  "button_source": "wall", "request_id": "busy"}, self.token)
+        self.assertEqual((code, result["action"]), (200, "cancelled_and_docking"))
+        self.room_planner("upstairs")
+        self.assertEqual(self.post({"floor": "upstairs", "gesture": "single", "rooms": ["Hall"],
+                                    "button_source": "wall", "request_id": "up"}, self.token)[0], 200)
+        self.assertEqual([ev["spaces"] for ev in self.app.s.read_events()], [["hall"], ["hall"], ["hall"]])
+
     def test_internal_contract_routes_to_the_floor_planner(self):
         body = {"floor": "upstairs", "gesture": "map_now_off", "rooms": ["Office"],
                 "request_id": "ha-context-1"}

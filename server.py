@@ -1273,16 +1273,21 @@ def append_once(ev, request_id, created_fields=None):
         return row, True
 
 
-def record_vacuum_ready(floor, request_id, map_rooms, observed_at):
+def record_vacuum_ready(floor, request_id, map_rooms, receipt):
     """Record one room-level confirmation per accepted operation, under the floor's planner lock."""
     if any(ev.get("type") == "vacuum_ready" and ev.get("floor") == floor and ev.get("request_id") == request_id
            for ev in read_events()):
         return False
+    extra = receipt.get("extra_ready_spaces", ())
     spaces = [space["id"] for space in HOUSE.get("tidy_spaces", [])
-              if map_rooms.intersection(space.get("map_rooms") or [space["id"]])]
+              if map_rooms.intersection(space.get("map_rooms") or [space["id"]])
+              or (space["id"] in extra and (space.get("floor") or "").casefold() == floor.casefold())]
     if not spaces:
         return False
-    append({"type": "vacuum_ready", "floor": floor, "request_id": request_id, "spaces": spaces, "ts": observed_at})
+    event = {"type": "vacuum_ready", "floor": floor, "request_id": request_id, "spaces": spaces, "ts": receipt["ts"]}
+    if receipt.get("button_source"):
+        event["button_source"] = receipt["button_source"]
+    append(event)
     return True
 
 
@@ -4767,7 +4772,7 @@ class H(BaseHTTPRequestHandler):
                     rooms = (set(receipt["map_rooms"]) if "map_rooms" in receipt
                              else planner.confirmed_map_rooms(b, result["rooms"]))
                     try:
-                        recorded = record_vacuum_ready(floor, request_id, rooms, receipt["ts"])
+                        recorded = record_vacuum_ready(floor, request_id, rooms, receipt)
                     except OSError:
                         return self.send(503, {"ok": False, "why": "vacancy queued; room confirmation needs retry"})
                     if not rooms and b.get("gesture") == "map_vacant_on":
