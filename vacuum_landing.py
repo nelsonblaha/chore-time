@@ -36,7 +36,7 @@ def destination(pilot, hold, config, now):
                 return "downstairs"
     tracker = pilot.get(config["occupancy"])
     rooms = tracker.get("attributes") or {}
-    if tracker.get("state") != "ok" or not fresh(rooms, now):
+    if tracker.get("state") != "ok" or rooms.get("schema_version") != 1 or not fresh(rooms, now):
         return None
     floors = rooms.get("floors") or {}
     lower = floors.get(config["floor"]) or {}
@@ -44,7 +44,7 @@ def destination(pilot, hold, config, now):
         row = (rooms.get("rooms") or {}).get(key) or {}
         # A newly located human counts. Unnamed radar or the robot's own PIR alone does not.
         people = row.get("people") or []
-        if (row.get("state") in ("occupied", "still") and row.get("overrides_local") is True
+        if (lower.get("state") == "occupied" and row.get("state") in ("occupied", "still") and row.get("overrides_local") is True
                 and people and all(isinstance(name,str) and not name.casefold().startswith("unknown") for name in people)
                 and type(row.get("valid_until")) in (float,int) and now < row["valid_until"] <= rooms["valid_until"]):
             return "downstairs"
@@ -60,7 +60,7 @@ def destination(pilot, hold, config, now):
     expected = rooms.get("expected")
     people = places.get("people")
     if (type(expected) is not int or expected < 1 or tracks.get("state") != str(expected)
-            or not fresh(places, now) or not isinstance(people, list) or len(people) != expected
+            or places.get("schema_version") != 1 or not fresh(places, now) or not isinstance(people, list) or len(people) != expected
             or rooms.get("people_min") != expected or rooms.get("people_max") != expected):
         return None
     upper = floors.get(config["other_floor"]) or {}
@@ -75,7 +75,8 @@ def destination(pilot, hold, config, now):
                 or not isinstance(options[0],dict) or person.get("elsewhere_probability") != 0):
             return None
         key = options[0].get("room")
-        if key in config["transit"] or key not in (upper.get("rooms") or []):
+        if (key in config["transit"] or key not in (upper.get("rooms") or [])
+                or person.get("possible_rooms") not in (None, [key])):
             return None
         room = (rooms.get("rooms") or {}).get(key) or {}
         if (room.get("state") not in ("occupied", "still") or not room.get("people")

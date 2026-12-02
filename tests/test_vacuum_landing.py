@@ -42,10 +42,10 @@ class LandingPause(unittest.TestCase):
         if lower_person:
             details["entry"]={"state":"occupied","overrides_local":True,"since":t,"valid_until":expiry,"people":["Resident"]}
         n=len(residents) or 1
-        self.h.S(fixtures.OCC,"ok",observed_at=t,valid_until=expiry,unexplained=0,roster_complete=True,
+        self.h.S(fixtures.OCC,"ok",schema_version=1,observed_at=t,valid_until=expiry,unexplained=0,roster_complete=True,
                  expected=n,people_min=n,people_max=n,rooms=details,floors={"downstairs":{"state":lower,"rooms":["entry"]},
                  "upstairs":{"state":"occupied","rooms":["landing","alpha","beta","stairs"]}})
-        self.h.S("sensor.tracks",str(len(people)),observed_at=t,valid_until=expiry,people=people)
+        self.h.S("sensor.tracks",str(len(people)),schema_version=1,observed_at=t,valid_until=expiry,people=people)
 
     def test_indefinite_restart_silence_then_return(self):
         self.clock[0]+=700
