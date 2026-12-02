@@ -50,6 +50,7 @@ The reward ids `show`, `movie` and `games` unlock TVs: streaming/casting, stream
 | `bedtime_ok` | still allowed at bedtime (brush teeth) |
 | `daily`, `weekly` | done for the day / week (`weekly: {"open_dow": 0, "due_dow": 4}`) |
 | `daylight` | closed after sunset (needs Home Assistant's `sun`) |
+| `dry` | closed while current weather/rain evidence says wet or is unavailable; automatically reopens when fresh evidence says dry |
 | `once` | disappears after it passes once |
 | `on_demand` | hidden until a grown-up opens it (a button on the parents' page), e.g. laundry after running the machines; hidden again once it passes |
 | `from`, `until` | ISO dates when it's available |
@@ -64,7 +65,7 @@ The reward ids `show`, `movie` and `games` unlock TVs: streaming/casting, stream
 | `household` | for two-home families: the household id it belongs to, or `"any"` (homework, brush teeth). Default: the first household |
 | `hidden` | resting, not shown |
 
-Most of these can be set without editing JSON: **＋ New chore** and **Edit** on the parents' page open a form for the name, subtitle (`desc`), icon, stars, how it repeats (one time, back after N days, once a day per kid, any time, or only when a grown-up opens it), where, which kids, which house, and the dates, times, daylight and length. The "Where" list comes from `house_tasks.floors` in house.json; picking a room also fills `floor`, and `map_rooms` when a robot-map room of that name is already in use.
+Most of these can be set without editing JSON: **＋ New chore** and **Edit** on the parents' page open a form for the name, subtitle (`desc`), icon, stars, how it repeats (one time, back after N days, once a day per kid, any time, or only when a grown-up opens it), where, which kids, which house, and the dates, times, daylight, dry-weather requirement and length. The "Where" list comes from `house_tasks.floors` in house.json; picking a room also fills `floor`, and `map_rooms` when a robot-map room of that name is already in use.
 
 ### Envelopes (letters)
 

@@ -1402,7 +1402,7 @@ def certify_at(ch, slot):
 
 # Fields a grown-up can set on a chart chore from the parents' page (the full chore form). Only keys present in the
 # request change; an empty/false value removes the key so chores.json stays tidy.
-CHORE_FLAGS = ("once", "each_daily", "on_demand", "daylight", "adult_first")
+CHORE_FLAGS = ("once", "each_daily", "on_demand", "daylight", "dry", "adult_first")
 
 
 def chore_fields(ch, c):
@@ -1465,7 +1465,7 @@ def grocy_period(x, more):
     return {"period_type": "dynamic-regular", "period_days": max(1, days)} if float(x.get("cooldown_h") or 0) > 0 else {"period_type": "manually"}
 
 
-GROCY_EXTRA_KEYS = ("once", "each_daily", "on_demand", "daylight", "adult_first", "household", "from", "until", "after", "before", "est_minutes")
+GROCY_EXTRA_KEYS = ("once", "each_daily", "on_demand", "daylight", "dry", "adult_first", "household", "from", "until", "after", "before", "est_minutes")
 
 
 def grocy_chore_userfields(gid, x, more, new=False):
@@ -2161,14 +2161,22 @@ def reward_closed(r, now=None):
 
 
 def chore_closed(ch, board):
-    """why a chore is unavailable right now (None = open): daylight-only after dark, one-time already done,
-    outside its from/until dates (e.g. cleaning the car only in daylight; a one-time job)"""
+    """Why a chore is unavailable right now (``None`` means open).
+
+    Outdoor conditions fail closed: a dry-weather chore needs a fresh, recognized
+    weather or rain reading, and a daylight chore needs the live sun state.
+    """
     from datetime import date
     today = date.today().isoformat()
     if ch.get("when_down") and not device_down(ch):
         return "fine"   # nothing unplugged: no job
     if ch.get("daylight") and not (GUARD.get("sun_up", True) if "GUARD" in globals() else True):
         return "dark"
+    if ch.get("dry"):
+        outdoor_ = GUARD.get("outdoor_context") if "GUARD" in globals() else None
+        state_ = (outdoor_ or {}).get("state")
+        if state_ != "allowed":
+            return "wet" if state_ == "blocked" else "weather"
     if ch.get("once") and (board.get(ch["id"]) or {}).get("last_clean"):
         return "done"
     if ch.get("slot") and (board.get(ch["id"]) or {}).get("claim_done"):
@@ -2344,12 +2352,19 @@ def home_of(c):
 
 def kid_where(c, kid):
     """Which household a kid is at now: kids[].where = {"entity", "on": household, "off": household} (Home Assistant),
-    refreshed by watch_kid_where; a recent login on a household-labelled display is stronger evidence."""
+    refreshed by watch_kid_where. A recent login on a household-labelled display
+    can identify an away household, but never overrides an explicit primary-home
+    switch. A neutral ``off`` value such as ``away`` therefore stays neutral until
+    a known display supplies real household evidence.
+    """
+    tracked = ((GUARD.get("kid_where") or {}) if "GUARD" in globals() else {}).get(kid)
+    if tracked == home_of(c):
+        return tracked
     seen = (((GUARD.get("kid_display_where") or {}).get(kid) or {}) if "GUARD" in globals() else {})
     if float(seen.get("valid_until") or 0) > time.time() and seen.get("household") in {
             h.get("id") for h in c.get("households") or []}:
         return seen["household"]
-    return ((GUARD.get("kid_where") or {}) if "GUARD" in globals() else {}).get(kid) or home_of(c)
+    return tracked or home_of(c)
 
 
 def record_kid_display_presence(c, kid, ip, verified=False, now=None):
@@ -6559,7 +6574,8 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/start" and chores[b["chore"]].get("slot"):
                 return self.send(409, {"error": "claim it instead"})
             if p == "/api/start" and chore_closed(chores[b["chore"]], st["board"]):
-                return self.send(409, {"error": {"dark": "only in daylight", "done": "already done"}.get(
+                return self.send(409, {"error": {"dark": "only in daylight", "wet": "only when it is dry outside",
+                                                "weather": "waiting for current outdoor conditions", "done": "already done"}.get(
                     chore_closed(chores[b["chore"]], st["board"]), "not today")})
             if p == "/api/start" and b["chore"] != "other" and not chores[b["chore"]].get("shared"):   # shared = each kid does their own (organizing)
                 busy_ = [k for k, a in st["active"].items() if a["chore"] == b["chore"] and k != b["kid"]] + \
@@ -9322,6 +9338,10 @@ def start_modules():
     if (HOUSE.get("kid_calendar") or {}).get("ics_url"):
         go("kid-calendar", schedule.watch)        # which weekends the kids are here (church-style slot chores)
     if HA_URL:
+        chores_ = cfg()["chores"]
+        if (any(ch.get("daylight") or ch.get("dry") for ch in chores_)
+                and not any((stepped_jobs.definition(ch) or {}).get("contexts") for ch in chores_)):
+            go("project-context", watch_project_context)   # refresh live sun/rain for ordinary outdoor chores
         push_ha(derive())
         go("ha-sensors", push_state_sensor)
         if HUBS:

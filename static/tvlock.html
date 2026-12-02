@@ -237,7 +237,7 @@ function load(){fetch("/api/state").then(function(r){return r.json()}).then(func
   document.getElementById("jobs").innerHTML=J.length?J.map(function(x){var c=x.c,b=x.b,hot=b.bonus&&x.p>b.base,t=[];
       if(hot)t.push(E("1f525")+" extra untidy +"+(x.p-b.base));
       if(hot&&Math.floor(Date.now()/20000)%3===0)t.push(E("1f9e9")+" or do part of it for a few "+E("2b50"));   // a third of the time: a piece of a big job still pays
-      if(c.before)t.push(E("23f0")+" until "+hhmm(c.before));else if(c.daylight)t.push(E("2600")+" while it's light");
+      if(c.before)t.push(E("23f0")+" until "+hhmm(c.before));else if(c.daylight&&c.dry)t.push(E("2600")+" in daylight and dry weather");else if(c.daylight)t.push(E("2600")+" while it's light");else if(c.dry)t.push(E("2600")+" while it's dry");
       if(c.only)t.push(c.only.map(function(k){var kk=S.config.kids.find(function(z){return z.id===k});return kk?E(kk.icon):""}).join(""));
       if(b.note)t.push(E("1f4dd")+" "+b.note);
       return '<div class="job'+(hot?' hot':'')+'"><span class="jp">'+(x.p!=null?x.p:"?")+' '+E("2b50")+'</span><span class="ji">'+E(c.icon)+'</span>'+

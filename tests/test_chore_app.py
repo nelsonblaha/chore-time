@@ -1824,6 +1824,21 @@ class Availability(Case):
         self.s.GUARD["sun_up"] = True
         self.assertIsNone(self.closed("car"))
 
+    def test_dry_weather_job_follows_live_conditions_and_fails_closed(self):
+        c = self.s.cfg()
+        next(ch for ch in c["chores"] if ch["id"] == "car")["dry"] = True
+        self.s.save_cfg(c)
+        self.s.GUARD["sun_up"] = True
+        self.s.GUARD["outdoor_context"] = {"state": "blocked", "reason": "rain"}
+        self.assertEqual(self.closed("car"), "wet")
+        code, reply = self.app.post("/api/start", {"kid": "max", "chore": "car"})
+        self.assertEqual(code, 409)
+        self.assertIn("dry", reply["error"])
+        self.s.GUARD["outdoor_context"] = {"state": "unknown", "reason": "weather unavailable"}
+        self.assertEqual(self.closed("car"), "weather")
+        self.s.GUARD["outdoor_context"] = {"state": "allowed", "reason": "dry"}
+        self.assertIsNone(self.closed("car"))
+
     def test_on_demand_job_only_after_a_grownup_opens_it(self):
         # laundry: there's only laundry when the machines ran; a grown-up opens it from the parents page
         self.assertEqual(self.closed("laundry"), "on_demand")
@@ -3490,6 +3505,19 @@ class TwoHouseholds(Case):
         self.assertGreater(evidence["valid_until"], evidence["observed_at"])
         self.assertEqual(self.app.post("/api/start", {"kid": "zoe", "chore": "mom_dishes"})[0], 409)
 
+    def test_primary_home_switch_wins_over_a_remote_display_session(self):
+        self.at("dad")
+        self.s.HUBS["remote_hub"] = {"ip": "127.0.0.1", "room": "remote_room", "household": "mom"}
+        self.s.record_kid_display_presence(self.s.cfg(), "zoe", "127.0.0.1", verified=True)
+        self.assertEqual(self.app.state()["kid_where"]["zoe"], "dad")
+
+    def test_neutral_away_state_needs_display_evidence_before_naming_other_house(self):
+        self.at("away")
+        self.assertEqual(self.app.state()["kid_where"]["zoe"], "away")
+        self.s.HUBS["remote_hub"] = {"ip": "127.0.0.1", "room": "remote_room", "household": "mom"}
+        self.s.record_kid_display_presence(self.s.cfg(), "zoe", "127.0.0.1", verified=True)
+        self.assertEqual(self.app.state()["kid_where"]["zoe"], "mom")
+
     def test_unknown_or_unlabelled_display_does_not_override_house_tracking(self):
         self.at("mom")
         self.s.HUBS["family_hub"] = {"ip": "127.0.0.1", "room": "family_room"}
@@ -3699,13 +3727,13 @@ class ChoreForm(Case):
             "name": "Plug things in", "points": 2, "icon": "1f50c", "desc": "Everything at the outlet by the speaker",
             "once": True, "each_daily": False, "on_demand": False, "cooldown_h": 0, "where": "Living Room",
             "only": ["ava", "max"], "household": "any", "after": "07:30", "before": "bad", "from": "", "until": "2026-12-01",
-            "daylight": False, "est_minutes": 5}})
+            "daylight": False, "dry": False, "est_minutes": 5}})
         self.assertEqual(code, 200, r)
         ch = next(x for x in self.s.cfg()["chores"] if x["name"] == "Plug things in")
         self.assertEqual((ch["desc"], ch["once"], ch["where"], ch["floor"], ch["map_rooms"]),
                          ("Everything at the outlet by the speaker", True, "Living Room", "Downstairs", ["living_room"]))
         self.assertEqual((ch["only"], ch["household"], ch["after"], ch["until"], ch["est_minutes"]), (["ava", "max"], "any", "07:30", "2026-12-01", 5))
-        for gone in ("before", "from", "daylight", "each_daily", "on_demand"):
+        for gone in ("before", "from", "daylight", "dry", "each_daily", "on_demand"):
             self.assertNotIn(gone, ch)
         self.assertIn("Living Room", self.app.state()["room_choices"]["Downstairs"])
         # edit: every kid = no "only"; first house = default (no key); comes back every 2 days
