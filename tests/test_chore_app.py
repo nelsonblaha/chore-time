@@ -2889,6 +2889,10 @@ class Vacuum(unittest.TestCase):
         self.S("sensor.robot_room_live", "Living Room", source="position", confidence=0.82,
                observed_at=self.now[0] - 600, expires_at=self.now[0] - 540)
         self.assertIn("stopped last placed in Living Room 10 min ago after", self.p.doing(self.p.D, "error"))
+        self.S("sensor.robot_room_live", "Hallway", source="map", confidence=0.3, plan_room="Kitchen",
+               plan_source="room_outlines", observed_at=self.now[0] - 5, expires_at=self.now[0] + 55)
+        self.assertIn("stopped in Kitchen by the floor drawing (its own map calls that spot Hallway; the robot's own "
+                      "map, 30% sure) after", self.p.doing(self.p.D, "error"))
         self.S("sensor.robot_room_live", "unknown")
         self.assertIn("stopped in Kitchen after", self.p.doing(self.p.D, "error"))     # no locator room: as before
 
@@ -3509,19 +3513,74 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.L.M[self.V] = cells
         rc = self.g["HOUSE"]["robot_locator"]["robots"][self.V]
         rc.update(plan_rooms=outlines, plan_floor=[1500, 300, 2000, 1000])
+        rc["dock"] = [1750, 650]                                                     # drawn where map 3500, 2500 is
+        self.L.M["_dock"] = {self.V: [3500, 2600, 1]}                                # the robot says 100 further on
         self.L.xy[self.V] = ((1000, 2000), self.now)
         x, y, source, _, model = self.L.plan_position(self.V, "Family Room", self.now)
-        self.assertEqual((round(x), round(y), source), (1800, 400, "room_anchors"))
-        self.assertEqual((model["samples"], model["rooms"]), (3, ["Den", "Family Room", "Hall"]))
-        self.assertLess(model["rms"], 1)
-        self.assertIsNone(self.L.plan_position(self.V, "Den", self.now))            # not in the room it is said to be in
-        self.assertEqual(self.L.plan_why[self.V], "position is outside Den")
+        self.assertEqual((source, model["rooms"], model["mirror"] if "mirror" in model else None),
+                         ("room_outlines", ["Den", "Family Room", "Hall"], None))
+        self.assertLess(abs(x - 1800) + abs(y - 400), 12)
+        self.assertEqual((model["samples"], model["within"], model["covered"]), (560, 1.0, 1.0))
+        self.assertLess(abs(model["dock_error"] - 10), 8)                            # the dock was never part of the fit
+        self.assertEqual(self.L.plan_room[self.V], "Family Room")
+        # the robot's own map may call this spot something else: the position stands, and the drawing names the room
+        self.assertIsNotNone(self.L.plan_position(self.V, "Den", self.now))
+        self.assertEqual(self.L.plan_room[self.V], "Family Room")
         self.L.xy[self.V] = ((1000, 6000), self.now)                                # the fit puts this off the floor
         self.assertIsNone(self.L.plan_position(self.V, "Hall", self.now))
         self.assertEqual(self.L.plan_why[self.V], "position is off the floor drawing")
         self.L.plan[self.V] = {"x": 9999, "y": 9999, "room": "Hall", "source": "radar", "at": self.now}
         self.L.xy[self.V] = ((1000, 4000), self.now)
-        self.assertEqual(self.L.plan_position(self.V, "Hall", self.now)[2], "room_anchors")  # a wild direct fix is passed over
+        self.assertEqual(self.L.plan_position(self.V, "Hall", self.now)[2], "room_outlines")  # a wild direct fix is passed over
+        self.assertEqual(self.L.M["_fit"][self.V]["cells"], 560)                     # kept with the learned map
+        again = self.fresh_from(self.L.M)
+        again.xy[self.V] = ((1000, 2000), self.now + 5)
+        with patch.object(self.loc, "outline_fit", side_effect=AssertionError("refitted")):
+            self.assertEqual(again.plan_position(self.V, "Family Room", self.now + 5)[2], "room_outlines")
+
+    def fresh_from(self, learned):
+        (self.tmp / "robot_map.json").write_text(json.dumps(learned))
+        L = self.loc.Locator(self.g)
+        L.position = lambda vac: self.pos
+        return L
+
+    def test_a_room_drawn_in_two_parts_and_stray_cells_outside_the_house(self):
+        # the hall is drawn as two boxes; the map is the drawing ten times the size; a sixth of the cells are junk
+        outlines = {"Den": [0, 0, 300, 300], "Kitchen": [300, 0, 700, 300],
+                    "Hall": [[0, 300, 700, 400], [[600, 400], [700, 400], [700, 700], [600, 700]]]}
+        cells = {}
+        for room, shape in outlines.items():
+            for box in self.loc.shape_list(shape):
+                xs, ys = [p[0] for p in box], [p[1] for p in box]
+                for x in range(int(min(xs)) * 10, int(max(xs)) * 10, 250):
+                    for y in range(int(min(ys)) * 10, int(max(ys)) * 10, 250):
+                        cells.setdefault(room, []).append((x + 125, y + 125))
+        exact = sum(len(v) for v in cells.values())
+        cells["Den"] += [(-4000 - 250 * i, -3000) for i in range(20)]               # a trail leading off the house
+        cells["Kitchen"] += [(9000, -2000 - 250 * i) for i in range(20)]
+        model = self.loc.outline_fit(cells, {r: self.loc.shape_list(s) for r, s in outlines.items()})
+        self.assertLess(abs(model["scale"] - 0.1), 0.008)                           # not shrunk to tuck the strays in
+        self.assertFalse(model["mirror"])
+        px = model["x"][0] * 6500 + model["x"][1] * 5500 + model["x"][2]
+        py = model["y"][0] * 6500 + model["y"][1] * 5500 + model["y"][2]
+        self.assertLess(abs(px - 650) + abs(py - 550), 30)                          # the hall's second part, to a cell
+        self.assertGreater(model["rooms"]["Hall"]["within"], 0.95)
+        self.assertLess(model["rooms"]["Den"]["within"], 0.9)                       # the junk shows in the room's score
+        self.assertIsNone(self.loc.outline_fit({"Den": cells["Den"], "Hall": cells["Hall"]}, {}))   # nothing drawn
+
+    def test_a_docked_robot_is_drawn_at_its_dock_and_reports_where_that_is_on_its_map(self):
+        rc = self.g["HOUSE"]["robot_locator"]["robots"][self.V]
+        rc.update(dock={"x": 120, "y": 40}, dock_room="Hall", plan_rooms={"Hall": [100, 0, 200, 100]})
+        self.L = self.fresh()
+        self.vac = {"state": "docked", "last_changed": self.iso(900)}
+        self.pos = (25500, 25500)
+        s = self.tick(1000)
+        self.assertEqual((s["state"], s["plan_x"], s["plan_y"], s["plan_source"], s["plan_room"]),
+                         ("Hall", 120, 40, "dock", "Hall"))
+        self.assertEqual(self.L.M["_dock"][self.V][:2], [25500, 25500])
+        self.pos = (1, 1)
+        self.tick(1100)
+        self.assertEqual(self.L.M["_dock"][self.V][:2], [25500, 25500])             # asked once a day, not every tick
 
     def test_what_the_robot_is_doing_is_published_and_written_on_training_pairs(self):
         rc = self.g["HOUSE"]["robot_locator"]["robots"][self.V]

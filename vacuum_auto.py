@@ -2877,7 +2877,12 @@ class Pilot:
         numeric = lambda value: type(value) in (int, float) and math.isfinite(value)
         if numeric(expires) and now >= expires and numeric(seen):
             return "last placed in %s %d min ago" % (room, max(1, round((now - seen) / 60)))
-        text = "in %s (%s" % (room, how)
+        drawn = attrs.get("plan_room")
+        if drawn and drawn != room and attrs.get("plan_source") == "room_outlines":
+            # the robot's rooms are its own division of the floor: name the room the drawing puts it in
+            text = "in %s by the floor drawing (its own map calls that spot %s; %s" % (drawn, room, how)
+        else:
+            text = "in %s (%s" % (room, how)
         if numeric(sure):
             text += ", %d%% sure" % round(100 * sure)
         if attrs.get("stalled") or (numeric(attrs.get("still_s")) and attrs["still_s"] >= 180):

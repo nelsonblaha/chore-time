@@ -30,11 +30,15 @@ camera/PIR events are attributed to the robot only when the robot estimate is in
 says the room is clear. The published `explains` map lets other automations suppress a false person hypothesis;
 `plan_x`, `plan_y`, `plan_source`, and `plan_at` place the robot on the drawing. Sensor/map pairs are written to the
 private data directory and radar pairs train a bounded affine robot-map-to-drawing transform.
-Better, per robot: "plan_rooms" ({robot room: [x0, y0, x1, y1] or [[x, y], ...] on the drawing}) pins that transform on
-fixed points, each room's learned floor against its outline (plan_source room_anchors; it can only turn, scale, shift
-and mirror), and "plan_floor" ([x0, y0, x1, y1] or an outline) bounds the floor. A drawing position is published only
-when its fit is tight enough, it is on the floor, and it is in or within plan_margin of the room the robot is in;
-otherwise plan_x/plan_y are empty and plan_why says why.
+Better, per robot: "plan_rooms" ({robot room: [x0, y0, x1, y1], or [[x, y], ...], or a list of such outlines, on the
+drawing}) fits the robot's map to the drawing from whole rooms: the floor learned in each room against that room's
+outline, both ways round (plan_source room_outlines; it can only turn, scale, shift and mirror). "plan_floor"
+([x0, y0, x1, y1] or an outline) bounds the floor, and "dock" ([x, y] on the drawing) places a docked robot and checks
+the fit: plan_model.dock_error is how far the fit puts the dock from where it is drawn. A drawing position is published
+only when enough of the learned floor falls in its own room ("plan_fit_min", 0.7) and it is on the floor; otherwise
+plan_x/plan_y are empty and plan_why says why. `plan_room` is the room the DRAWING puts that position in; the robot's
+own rooms are its own division of the floor, so plan_room and the state can differ, and where they do the drawing's
+room is the one a person would name.
 The room read from the robot's own position is an interpretation, not a fact: `independent_confirmations` counts the
 votes from anything other than the robot (a person, a camera, another sensor) for that room on and around that spot,
 confidence is capped at 0.6 where there are none and at 0.3 where the spot is `disputed` (a person's correction next
@@ -46,6 +50,7 @@ motion sensor, camera motion, moving radar target or sound: those are a person.
 state and suction level it is published as `activity` and written on every training pair, so anything that hears or
 senses the robot can be judged against how loud and how wet it was at that moment.
 """
+import hashlib
 import json
 import math
 import time
@@ -69,6 +74,11 @@ STILL_MAP = 150     # map units (mm): the robot's own position within this of wh
 UNCONFIRMED_CONF = 0.6   # the most the robot's own word is worth where nothing independent has confirmed the room
 DISPUTED_CONF = 0.3      # ... and where a person has contradicted that interpretation next door
 ROOM_SETTLE_S = 20  # the robot's own room report teaches the outline only after reading the same this long
+FIT_CAP = 80        # drawing units past which a learned cell is simply "out" of its room for the outline fit
+FIT_BIN = 40        # ... and the spacing of the points an outline must be covered at
+FIT_REFIT_S = 6 * 3600   # the outline fit is redone this often, or sooner once the learned floor has grown
+FIT_MIN_WITHIN = 0.7     # share of learned cells that must fall in or beside their own room for the fit to be used
+DOCK_REREAD_S = 86400
 STALLED_S = 180     # "cleaning" with a position that has not moved this long: stuck, or its position has frozen
 STAMPS = ("observed_at", "expires_at", "published_at", "held_since", "evidence", "still_s")
 # --- fusion: every live source is evidence; each source's trust is learned from moments the answer is known
@@ -221,6 +231,137 @@ def shape_distance(points, x, y):
     return 0.0 if inside else nearest
 
 
+def shape_xy(value):
+    """A point on the drawing: [x, y] or {"x": .., "y": ..} -> (x, y), or None."""
+    try:
+        if isinstance(value, dict):
+            return float(value["x"]), float(value["y"])
+        x, y = value
+        return float(x), float(y)
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def hash_text(text):
+    return hashlib.sha1(text.encode()).hexdigest()[:12]
+
+
+def shape_list(shape):
+    """A room on the drawing as a list of outlines: one box or outline, or a list of them (a hall drawn in two parts)."""
+    one = shape_points(shape)
+    if one:
+        return [one]
+    try:
+        return [points for points in (shape_points(part) for part in shape) if points]
+    except TypeError:
+        return []
+
+
+def shapes_centre(shapes):
+    area = cx = cy = 0.0
+    for points in shapes:
+        a = abs(sum(x0 * points[(i + 1) % len(points)][1] - points[(i + 1) % len(points)][0] * y0
+                    for i, (x0, y0) in enumerate(points))) / 2 or 1e-9
+        x, y = shape_centre(points)
+        area, cx, cy = area + a, cx + x * a, cy + y * a
+    return cx / area, cy / area
+
+
+def shapes_distance(shapes, x, y):
+    return min(shape_distance(points, x, y) for points in shapes)
+
+
+def outline_fit(cells, shapes):
+    """The robot-map -> drawing fit from whole rooms. cells = {room: [(map_x, map_y)]} the robot has been in,
+    shapes = {room: [outline, ...]} on the drawing. It can only turn, scale evenly, shift and mirror. It starts from
+    the rooms' middles and is then moved until, both ways round, each room's cells lie inside that room's outline and
+    each outline is covered by its cells: the second half matters, because stray cells all lie outside the house, and
+    a fit judged only on the first half shrinks the map to tuck them in. Distances stop counting past FIT_CAP, so a
+    wrongly learned corner cannot drag it. -> the model with how well it fits, or None (under three rooms, or in a line)."""
+    rooms = sorted(room for room in cells if shapes.get(room) and len(cells[room]) >= ANCHOR_CELLS)
+    if len(rooms) < 3:
+        return None
+    pairs = [(sum(x for x, _ in cells[r]) / len(cells[r]), sum(y for _, y in cells[r]) / len(cells[r]),
+              *shapes_centre(shapes[r])) for r in rooms]
+    xs, ys = [p[2] for p in pairs], [p[3] for p in pairs]
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    xx, yy = sum((x - mx) ** 2 for x in xs), sum((y - my) ** 2 for y in ys)
+    xy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    if xx + yy <= 0 or (xx * yy - xy * xy) / ((xx + yy) / 2) ** 2 < 0.02:    # all in one line: it could flip over
+        return None
+    start = similarity(pairs)
+    if not start:
+        return None
+    mirror = 1.0 if start["x"][0] * start["y"][1] - start["x"][1] * start["y"][0] > 0 else -1.0
+    n = sum(len(cells[r]) for r in rooms)
+    cx, cy = sum(x for r in rooms for x, _ in cells[r]) / n, sum(y for r in rooms for _, y in cells[r]) / n
+    grid = {}                      # points spread over each outline, which the room's cells ought to cover
+    for room in rooms:
+        points = []
+        for outline in shapes[room]:
+            ox, oy = [q[0] for q in outline], [q[1] for q in outline]
+            y = min(oy) + FIT_BIN / 2
+            while y < max(oy):
+                x = min(ox) + FIT_BIN / 2
+                while x < max(ox):
+                    if shape_distance(outline, x, y) == 0:
+                        points.append((int(x // FIT_BIN), int(y // FIT_BIN)))
+                    x += FIT_BIN
+                y += FIT_BIN
+        grid[room] = points
+
+    def matrix(c):
+        a, b = c[1] * math.cos(math.radians(c[0])), c[1] * math.sin(math.radians(c[0]))
+        return ([a, -b * mirror, c[2] - a * cx + b * mirror * cy], [b, a * mirror, c[3] - b * cx - a * mirror * cy])
+
+    def measure(c, detail=False):
+        mx_, my_ = matrix(c)
+        out = covered = wanted = 0.0
+        rows = {}
+        for room in rooms:
+            seen, far = set(), []
+            for x, y in cells[room]:
+                qx, qy = mx_[0] * x + mx_[1] * y + mx_[2], my_[0] * x + my_[1] * y + my_[2]
+                far.append(shapes_distance(shapes[room], qx, qy))
+                seen.add((int(qx // FIT_BIN), int(qy // FIT_BIN)))
+            out += sum(min(d, FIT_CAP) for d in far)
+            hit = sum(any((bx + i, by + j) in seen for i in (-1, 0, 1) for j in (-1, 0, 1)) for bx, by in grid[room])
+            covered, wanted = covered + hit, wanted + len(grid[room])
+            if detail:
+                far.sort()
+                rows[room] = {"cells": len(far), "inside": round(sum(d == 0 for d in far) / len(far), 2),
+                              "within": round(sum(d <= PLAN_MARGIN for d in far) / len(far), 2),
+                              "worst_tenth": round(far[int(len(far) * 0.9)], 1),
+                              "covered": round(hit / len(grid[room]), 2) if grid[room] else None}
+        cover = covered / wanted if wanted else 1.0
+        return out / n / FIT_CAP + (1 - cover), cover, rows
+
+    cur = [math.degrees(math.atan2(start["y"][0], start["x"][0])), math.hypot(start["x"][0], start["y"][0]),
+           start["x"][0] * cx + start["x"][1] * cy + start["x"][2], start["y"][0] * cx + start["y"][1] * cy + start["y"][2]]
+    best = measure(cur)[0]
+    step = [4.0, cur[1] * 0.08, 64.0, 64.0]
+    for _ in range(400):
+        moved = False
+        for i in range(4):
+            for sign in (1, -1):
+                trial = list(cur)
+                trial[i] += sign * step[i]
+                cost = measure(trial)[0]
+                if cost < best - 1e-9:
+                    cur, best, moved = trial, cost, True
+                    break
+        if not moved:
+            step = [v / 2 for v in step]
+            if step[0] < 0.05:
+                break
+    mx_, my_ = matrix(cur)
+    _, cover, rows = measure(cur, detail=True)
+    total = lambda key: sum(rows[r][key] * rows[r]["cells"] for r in rooms) / n
+    return {"x": mx_, "y": my_, "samples": n, "rooms": rows, "inside": round(total("inside"), 2),
+            "within": round(total("within"), 2), "covered": round(cover, 2), "turn": round(cur[0], 1),
+            "scale": round(cur[1], 5), "mirror": mirror < 0}
+
+
 def stray_cells(cells):
     """Learned cells that are probably mislabelled: three votes or fewer, sitting where the cells around them (two
     cells out) clearly belong to another room. A cell that is merely alone is kept: a robot's path is thin. -> [key]"""
@@ -300,7 +441,9 @@ class Locator:
         self.suspect = {}       # vacuum -> the still-since stamp of a position that stood still while "cleaning"
         self.room_since = {}    # vacuum -> (the robot's own room report, since when it has read that)
         self.act = {}           # vacuum -> what the robot is doing this tick (state, suction, mop...): context for every sensor
-        self.anchor = {}        # vacuum -> (fitted at, room-anchored model or None)
+        self.anchor = {}        # vacuum -> (fitted at, room outline model or None, learned cells it was fitted on)
+        self.plan_room = {}     # vacuum -> the room the drawing puts its published position in
+        self.dock_read = {}     # vacuum -> when its dock position was last asked for
         self.learned = {}       # vacuum -> when the fused estimate last taught the outlines
         self.plast = {}         # vacuum -> last position call while cleaning
         self.pub = {}           # vacuum -> last published signature
@@ -769,65 +912,89 @@ class Locator:
         return out
 
     def anchor_model(self, vac, now):
-        """The robot-map -> drawing fit pinned on rooms: each room whose outline on the drawing is configured
-        (plan_rooms) and whose floor the robot has learned gives one fixed pair, the middle of its learned cells and
-        the middle of its outline. Needs three rooms that are not in a line. Refitted at most once a minute."""
-        cached = self.anchor.get(vac)
-        if cached and now - cached[0] < ANCHOR_REFIT_S:
-            return cached[1]
-        shapes = {room: shape_points(shape) for room, shape in ((self.cfg.get(vac) or {}).get("plan_rooms") or {}).items()}
+        """The robot-map -> drawing fit from the rooms drawn in plan_rooms and the floor the robot has learned in each
+        (outline_fit). Kept with the learned map, and redone every few hours or once the learned floor has grown by a
+        twentieth. If the dock is drawn ("dock": [x, y]) and the robot has reported its position on it, `dock_error`
+        is how far the fit puts the dock from where it is drawn: the fit never saw the dock, so that is an honest
+        measure of how far off a drawn position may be."""
+        rc = self.cfg.get(vac) or {}
+        shapes = {room: shape_list(shape) for room, shape in (rc.get("plan_rooms") or {}).items()}
+        shapes = {room: parts for room, parts in shapes.items() if parts}
+        if not shapes:
+            return None
         cells = {}
         for key, votes in (self.M.get(vac) or {}).items():
+            if not votes:
+                continue
             room = max(votes, key=votes.get)
-            if shapes.get(room):
+            if room in shapes and votes[room] / sum(votes.values()) >= 0.6:      # a cell two rooms claim pins neither
                 cx, cy = (int(v) for v in key.split(","))
                 cells.setdefault(room, []).append(((cx + 0.5) * CELL, (cy + 0.5) * CELL))
-        pairs, rooms = [], []
-        for room, points in sorted(cells.items()):
-            if len(points) < ANCHOR_CELLS:
-                continue
-            centre = shape_centre(shapes[room])
-            pairs.append((sum(x for x, _ in points) / len(points), sum(y for _, y in points) / len(points), *centre))
-            rooms.append(room)
-        model = None
-        if len(pairs) >= 3:
-            xs, ys = [p[2] for p in pairs], [p[3] for p in pairs]
-            mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
-            xx, yy = sum((x - mx) ** 2 for x in xs), sum((y - my) ** 2 for y in ys)
-            xy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-            if xx + yy > 0 and (xx * yy - xy * xy) / ((xx + yy) / 2) ** 2 >= 0.02:   # not all in one line
-                model = similarity(pairs)
-                if model:
-                    model["rooms"] = rooms
-        self.anchor[vac] = (now, model)
+        count = sum(len(points) for points in cells.values())
+        kept = (self.M.get("_fit") or {}).get(vac)
+        shape_key = json.dumps(rc.get("plan_rooms"), sort_keys=True)
+        if vac not in self.anchor and kept and kept.get("shapes") == hash_text(shape_key):
+            self.anchor[vac] = (kept["at"], kept["model"], kept["cells"])
+        cached = self.anchor.get(vac)
+        if not (cached and now - cached[0] < ANCHOR_REFIT_S) and not (
+                cached and now - cached[0] < FIT_REFIT_S and abs(count - cached[2]) * 20 < max(cached[2], 1)):
+            model = outline_fit(cells, shapes)
+            self.anchor[vac] = cached = (now, model, count)
+            self.M.setdefault("_fit", {})[vac] = {"at": now, "model": model, "cells": count,
+                                                   "shapes": hash_text(shape_key)}
+            self.dirty = True
+        model = cached[1]
+        dock, at_dock = shape_xy(rc.get("dock")), (self.M.get("_dock") or {}).get(vac)
+        if model and dock and at_dock:
+            px = model["x"][0] * at_dock[0] + model["x"][1] * at_dock[1] + model["x"][2]
+            py = model["y"][0] * at_dock[0] + model["y"][1] * at_dock[1] + model["y"][2]
+            model = dict(model, dock_error=round(math.hypot(px - dock[0], py - dock[1]), 1))
         return model
 
     def plan_allowed(self, vac, room, x, y):
-        """None when the drawing position may be published, else why not: never off the floor (plan_floor), never
-        outside the room the robot is in (plan_rooms, with a little slack for walls and doorways)."""
+        """None when a drawing position that some sensor gave may be published, else why not: never off the floor
+        (plan_floor), never outside the room the robot is in (plan_rooms, with a little slack for walls and doors)."""
         rc = self.cfg.get(vac) or {}
         floor = shape_points(rc.get("plan_floor") or [])
         if floor and shape_distance(floor, x, y) > 0:
             return "position is off the floor drawing"
-        outline = shape_points((rc.get("plan_rooms") or {}).get(room) or [])
-        if outline and shape_distance(outline, x, y) > float(rc.get("plan_margin", PLAN_MARGIN)):
+        outlines = shape_list((rc.get("plan_rooms") or {}).get(room) or [])
+        if outlines and shapes_distance(outlines, x, y) > float(rc.get("plan_margin", PLAN_MARGIN)):
             return "position is outside %s" % room
         return None
 
+    def drawn_room(self, vac, x, y):
+        """The room whose outline on the drawing holds this point (or is within the margin of it), or None."""
+        rc = self.cfg.get(vac) or {}
+        best = None
+        for room, shape in (rc.get("plan_rooms") or {}).items():
+            outlines = shape_list(shape)
+            if outlines:
+                d = shapes_distance(outlines, x, y)
+                if best is None or d < best[0]:
+                    best = (d, room)
+        return best[1] if best and best[0] <= float(rc.get("plan_margin", PLAN_MARGIN)) else None
+
     def plan_position(self, vac, room, now):
-        """(x, y, source, at, model) on the drawing, or None with self.plan_why[vac] saying why not."""
+        """(x, y, source, at, model) on the drawing, or None with self.plan_why[vac] saying why not.
+        self.plan_room[vac] is then the room the drawing itself puts that point in, which need not be the room the
+        robot's own map names: its rooms are its own division of the floor, and the two do not agree everywhere."""
         self.plan_why[vac] = None
+        self.plan_room[vac] = None
         direct = self.plan.get(vac)
         if direct and now - direct["at"] <= PLAN_TTL and direct["room"] == room \
                 and not self.plan_allowed(vac, room, direct["x"], direct["y"]):
+            self.plan_room[vac] = self.drawn_room(vac, direct["x"], direct["y"])
             return direct["x"], direct["y"], direct["source"], direct["at"], None
         xy = self.xy.get(vac)
         if not xy or now - xy[1] > POS_TTL:
             self.plan_why[vac] = "no fresh robot-map position"
             return None
-        model, source = self.anchor_model(vac, now), "room_anchors"
-        if model and model["rms"] > float((self.cfg.get(vac) or {}).get("plan_anchor_max_rms", 4 * PLAN_MAX_RMS)):
-            self.plan_why[vac] = "room-anchored fit too loose (rms %s over %d rooms)" % (model["rms"], model["samples"])
+        rc = self.cfg.get(vac) or {}
+        model, source = self.anchor_model(vac, now), "room_outlines"
+        if model and model["within"] < float(rc.get("plan_fit_min", FIT_MIN_WITHIN)):
+            self.plan_why[vac] = "room outline fit too loose (%d%% of the learned floor falls in its own room)" % round(
+                100 * model["within"])
             return None
         if not model:
             samples = (self.M.get("_plan_samples") or {}).get(vac) or []
@@ -845,13 +1012,19 @@ class Locator:
         vector = [float(xy[0][0]), float(xy[0][1]), 1.0]
         px = sum(model["x"][i] * vector[i] for i in range(3))
         py = sum(model["y"][i] * vector[i] for i in range(3))
-        why = self.plan_allowed(vac, room, px, py)
+        if source == "room_outlines":
+            floor = shape_points(rc.get("plan_floor") or [])
+            why = "position is off the floor drawing" if floor and shape_distance(floor, px, py) > 0 else None
+        else:
+            why = self.plan_allowed(vac, room, px, py)
         if why:
             self.plan_why[vac] = why
             return None
-        info = {"samples": model["samples"], "rms": model["rms"]}
+        self.plan_room[vac] = self.drawn_room(vac, px, py)
+        info = {key: model[key] for key in ("samples", "rms", "within", "inside", "covered", "dock_error", "scale", "turn")
+                if model.get(key) is not None}
         if model.get("rooms"):
-            info["rooms"] = model["rooms"]
+            info["rooms"] = sorted(model["rooms"])
         return px, py, source, xy[1], info
 
     def corrections(self, now):
@@ -936,6 +1109,14 @@ class Locator:
             vs = self.g["ha_get"](vac, self.tok)
             st, since = vs.get("state"), epoch(vs)
             self.act[vac] = self.activity(vac, rc, vs)
+            known = (self.M.get("_dock") or {}).get(vac)
+            if st in DOCK_STATES and rc.get("dock") and (not known or now - known[2] >= DOCK_REREAD_S) \
+                    and (vac not in self.dock_read or now - self.dock_read[vac] >= 3600):
+                self.dock_read[vac] = now          # on its dock the robot's own position is the dock's place on its map
+                at_dock = self.position(vac)
+                if at_dock:
+                    self.M.setdefault("_dock", {})[vac] = [at_dock[0], at_dock[1], int(now)]
+                    changed = True
             room_now = self.g["ha_get"](rc["room_sensor"], self.tok).get("state")
             if (self.room_since.get(vac) or (None, 0))[0] != room_now:
                 self.room_since[vac] = (room_now, now)
@@ -1006,9 +1187,13 @@ class Locator:
             final_room = loc["room"]
             loc["explains"] = self.explains(vac, final_room, now) if final_room != "unknown" else {}
             plan = self.plan_position(vac, final_room, now) if final_room != "unknown" else None
+            dock = shape_xy(rc.get("dock"))
+            if st in DOCK_STATES and dock:
+                plan = (dock[0], dock[1], "dock", now, None)       # on its dock it is where the dock is drawn
+                self.plan_room[vac] = self.drawn_room(vac, *dock)
             if plan:
                 loc.update(plan_x=round(plan[0], 2), plan_y=round(plan[1], 2), plan_source=plan[2],
-                           plan_at=plan[3], plan_model=plan[4])
+                           plan_at=plan[3], plan_model=plan[4], plan_room=self.plan_room.get(vac))
             elif final_room != "unknown":
                 loc["plan_why"] = self.plan_why.get(vac)
             self.publish(vac, rc, loc, st, since, now)
@@ -1036,6 +1221,7 @@ class Locator:
                  "plan_x": loc.get("plan_x"), "plan_y": loc.get("plan_y"),
                  "plan_source": loc.get("plan_source"), "plan_at": int(loc["plan_at"]) if loc.get("plan_at") else None,
                  "plan_model": loc.get("plan_model"), "plan_why": loc.get("plan_why"),
+                 "plan_room": loc.get("plan_room"),
                  "still_s": loc.get("still_s"), "stalled": loc.get("stalled"),
                  "position_suspect": loc.get("position_suspect"),
                  "independent_confirmations": loc.get("independent_confirmations"), "disputed": loc.get("disputed"),
