@@ -3521,6 +3521,7 @@ class Vacuum(unittest.TestCase):
         go = ("roborock.set_vacuum_goto_position", {"entity_id": self.va.VAC, "x": 30100, "y": 24200})
         self.assertEqual(self.calls, [go])
         self.assertEqual(self.summon("call-2")["action"], "summon_coming")      # pressed again: nothing more is sent
+        self.assertEqual(self.p.summon_public("docked", "off", self.now[0])["last_reply"], "Robot is coming to the Den")
         self.assertEqual(self.calls, [go])
         self.S(self.va.VAC, "cleaning")                                       # how the robot reports driving to a point
         self.assertEqual(self.tick(), [])
@@ -3557,6 +3558,9 @@ class Vacuum(unittest.TestCase):
         self.assertEqual((refused["ok"], refused["action"]), (False, "summon_refused"))
         self.assertIn("working", refused["why"])
         self.assertEqual(self.calls, [])                                      # and its clean is not cancelled
+        shown = self.p.summon_public("cleaning", "on", self.now[0])           # for a screen that cannot read the reply
+        self.assertEqual((shown["last_reply"], shown["last_reply_at"], shown["last_reply_ok"]),
+                         ("Not called: " + refused["why"], self.now[0], False))
         self.assertFalse(self.p.D.get("summon"))
 
     def test_a_robot_that_stops_short_is_not_called_ready_and_goes_home(self):

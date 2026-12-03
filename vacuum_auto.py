@@ -1349,17 +1349,22 @@ class Pilot:
         cur = D.get("summon")
         if cur:
             result = {"ok": True, "action": "summon_" + cur["state"], "rooms": [], "why": self.summon_text()}
+            D["summon_reply"] = {"why": result["why"], "at": now, "ok": True}
             self._remember_button_result(request_id, result, now)
             self.save()
             return result
         block = self.summon_block(vs, incl, now)
         if block:
+            # a screen that cannot read the answer to its own press shows this instead
+            D["summon_reply"] = {"why": "Not called: " + block, "at": now, "ok": False}
             self.log("summon_refused", request_id=request_id, why=block)
+            self.save()
             return {"ok": False, "action": "summon_refused", "rooms": [], "why": block}
         self.call("roborock.set_vacuum_goto_position", {"entity_id": VAC, "x": SUMMON["x"], "y": SUMMON["y"]})
         D["summon"] = {"state": "coming", "since": now, "request_id": request_id, "from": vs, "moved": False}
         D.pop("summon_last", None)
         result = {"ok": True, "action": "summon_coming", "rooms": [], "why": self.summon_text()}
+        D["summon_reply"] = {"why": result["why"], "at": now, "ok": True}
         self._remember_button_result(request_id, result, now)
         self.log("summon", request_id=request_id, x=SUMMON["x"], y=SUMMON["y"], place=SUMMON["name"], robot=vs)
         self.save()
@@ -1414,12 +1419,14 @@ class Pilot:
 
     def summon_public(self, vs, incl, now):
         cur, last = self.D.get("summon") or {}, self.D.get("summon_last") or {}
+        reply = self.D.get("summon_reply") or {}
         block = None if cur else self.summon_block(vs, incl, now)
         return {"configured": bool(SUMMON), "place": SUMMON["name"] if SUMMON else None,
                 "state": cur.get("state") or "none", "text": self.summon_text() if cur else "",
                 "confirmed": cur.get("confirmed"),
                 "since": cur.get("ready_since") or cur.get("since"), "can_summon": bool(SUMMON) and not cur and not block,
                 "why_not": block,
+                "last_reply": reply.get("why"), "last_reply_at": reply.get("at"), "last_reply_ok": reply.get("ok"),
                 "last_problem": ("The robot did not come: " + last["why"]) if last.get("failed")
                 and now - last.get("ended", 0) < 3600 else None}
 
