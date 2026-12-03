@@ -3503,6 +3503,72 @@ class Vacuum(unittest.TestCase):
         self.assertIn(("vacuum.return_to_base", {"entity_id": self.va.VAC}), self.calls)
         self.assertEqual(self.p.D.get("manual_queue", []), [])
 
+    def summon(self, rid="call-1"):
+        return self.p.button_request({"gesture": "summon", "rooms": [], "request_id": rid})
+
+    def summoned(self):
+        return self.posts[-1][2]["summon"]
+
+    def test_called_over_for_service_it_drives_to_the_spot_and_waits_until_sent_home(self):
+        self.va.SUMMON = {"x": 30100, "y": 24200, "name": "Den"}
+        self.addCleanup(setattr, self.va, "SUMMON", None)
+        before = self.p.summon_public("docked", "off", self.now[0])
+        self.assertEqual((before["state"], before["can_summon"], before["place"]), ("none", True, "Den"))
+        first = self.summon()
+        self.assertEqual((first["ok"], first["action"], first["why"]), (True, "summon_coming", "Robot is coming to the Den"))
+        go = ("roborock.set_vacuum_goto_position", {"entity_id": self.va.VAC, "x": 30100, "y": 24200})
+        self.assertEqual(self.calls, [go])
+        self.assertEqual(self.summon("call-2")["action"], "summon_coming")      # pressed again: nothing more is sent
+        self.assertEqual(self.calls, [go])
+        self.S(self.va.VAC, "cleaning")                                       # how the robot reports driving to a point
+        self.assertEqual(self.tick(), [])
+        self.assertEqual((self.summoned()["state"], self.summoned()["text"], self.posts[-1][2]["why"]),
+                         ("coming", "Robot is coming to the Den", "Robot is coming to the Den"))
+        self.S(self.va.VAC, "idle")
+        self.assertEqual(self.tick(), [])
+        self.assertEqual((self.summoned()["state"], self.summoned()["text"]), ("ready", "Robot ready in the Den"))
+        self.assertFalse(self.summoned()["can_summon"])
+        # it stays there: hours pass, the floor is empty, rooms are due and a clean is asked for, and nothing is sent
+        asked = self.p.button_request({"gesture": "double", "rooms": ["Kitchen"], "request_id": "clean-kitchen"})
+        self.assertEqual((asked["ok"], len(self.p.D["manual_queue"])), (True, 1), asked)
+        self.calls.clear()
+        for _ in range(40):
+            self.assertEqual(self.tick(600), [])
+        self.assertEqual(self.summoned()["state"], "ready")
+        self.assertIn("out for service", self.p.manual_wait("idle", "off", self.now[0]))
+        self.S(self.va.VAC, "returning")                                      # the grown-up sends it home
+        self.tick()
+        self.assertEqual(self.summoned()["state"], "none")
+        self.assertIsNone(self.summoned()["last_problem"])
+
+    def test_a_robot_that_is_working_or_has_no_service_spot_is_not_called_over(self):
+        self.assertEqual(self.summon()["why"], "no service spot is set up for this robot")
+        self.va.SUMMON = {"x": 1, "y": 2, "name": "Den"}
+        self.addCleanup(setattr, self.va, "SUMMON", None)
+        self.S(self.va.VAC, "cleaning")
+        self.S(self.va.IN_CLEAN, "on")
+        refused = self.summon("call-busy")
+        self.assertEqual((refused["ok"], refused["action"]), (False, "summon_refused"))
+        self.assertIn("working", refused["why"])
+        self.assertEqual(self.calls, [])                                      # and its clean is not cancelled
+        self.assertFalse(self.p.D.get("summon"))
+
+    def test_a_robot_that_never_sets_off_or_turns_back_says_so(self):
+        self.va.SUMMON = {"x": 1, "y": 2, "name": "Den"}
+        self.addCleanup(setattr, self.va, "SUMMON", None)
+        self.S(self.va.ENABLE, "off")                                         # nothing else is going on
+        self.summon()
+        self.tick(self.va.SUMMON_START_S + 5)                                 # still on its dock
+        self.assertEqual(self.summoned()["state"], "none")
+        self.assertEqual(self.summoned()["last_problem"], "The robot did not come: it never set off")
+        self.summon("call-again")
+        self.S(self.va.VAC, "cleaning")
+        self.tick()
+        self.assertIsNone(self.summoned()["last_problem"])
+        self.S(self.va.VAC, "docked")
+        self.tick()
+        self.assertEqual(self.summoned()["last_problem"], "The robot did not come: it went back to its dock without getting there")
+
     def test_downstairs_idle_maintenance_probe_is_non_scheduling(self):
         result = self.p.button_request({"gesture": "maintenance_probe", "rooms": [],
                                         "request_id": "down-maintenance"})

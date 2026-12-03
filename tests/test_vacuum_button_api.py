@@ -194,7 +194,8 @@ class VacuumButtonApiTest(unittest.TestCase):
         fixture.va.BUTTON_READY_SPACES = {"wall": ["other"]}
         cases = [("map_vacant_on", ["Hall"], 200), ("map_vacant_off", ["Hall"], 200),
                  ("map_now_on", ["Hall"], 200), ("map_now_off", ["Hall"], 200),
-                 ("maintenance_probe", [], 200), ("single", ["missing"], 400), ("cancel", [], 200)]
+                 ("maintenance_probe", [], 200), ("single", ["missing"], 400), ("cancel", [], 200),
+                 ("summon", [], 400), ("summon", ["Hall"], 400)]      # no service spot is set up in this house
         for gesture, rooms, expected in cases:
             body = {"floor": "downstairs", "gesture": gesture, "request_id": gesture, "rooms": rooms,
                     "button_source": "wall"}

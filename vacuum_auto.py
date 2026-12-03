@@ -58,6 +58,9 @@ FLOOR = "downstairs"
 BACKOFF = True
 PIN_MAP = False
 DISPATCH = None       # house.json dispatch_script: HA's one serial start/map/resume path for this robot, if it has one
+SUMMON = None         # house.json summon {x, y, name}: the spot the robot is called to for a grown-up to service it
+SUMMON_ARRIVE_S = 900
+SUMMON_START_S = 120
 HELD_REQUESTS = {}    # house.json held_requests {request id: why}: a queued clean kept aside until someone decides
 PIN_SETTLE_S = 90     # no dispatch this soon after the robot was asked to load its map
 PIN_BACKOFF_S = (30 * 60, 2 * 3600, 8 * 3600, 24 * 3600)   # between map loads that did not take
@@ -184,7 +187,12 @@ def configure(v):
     # to find out how untidy it really is; if it gets stuck, that's the proof, and the kids rescue it (a rescue job)
     EXPLORE = v.get("explore") or {}
     PIN_MAP = bool(v.get("pin_map"))   # put the robot back on map_name whenever it sits docked on another map
-    global HELD_REQUESTS, DISPATCH
+    global HELD_REQUESTS, DISPATCH, SUMMON
+    spot = v.get("summon") or {}
+    try:
+        SUMMON = {"x": int(spot["x"]), "y": int(spot["y"]), "name": str(spot.get("name") or "the service spot")}
+    except (KeyError, TypeError, ValueError):
+        SUMMON = None
     HELD_REQUESTS = {str(k): str(why) for k, why in (v.get("held_requests") or {}).items()}
     DISPATCH = v.get("dispatch_script")   # e.g. script.downstairs_vacuum_dispatch {pin_only|whole_floor|resume_only}
     BACKOFF = v.get("failed_start_backoff", True)   # false while someone is fixing the robot: retry every window
@@ -1160,7 +1168,7 @@ class Pilot:
         request_id = str(body.get("request_id") or "").strip()[:160]
         supplied = body.get("rooms")
         map_gestures = ("map_now_on", "map_now_off", "map_vacant_on", "map_vacant_off")
-        if gesture not in ("single", "double", "long", "cancel", "maintenance_probe") + map_gestures:
+        if gesture not in ("single", "double", "long", "cancel", "maintenance_probe", "summon") + map_gestures:
             return {"ok": False, "rooms": [], "why": "unknown gesture"}
         if not request_id:
             return {"ok": False, "rooms": [], "why": "request_id is required"}
@@ -1187,6 +1195,10 @@ class Pilot:
             return {"ok": True, "action": "clean_now_queued", "rooms": seen[request_id]["rooms"],
                     "why": "already queued"}
         now = time.time()
+        if gesture == "summon":
+            if supplied:
+                return {"ok": False, "rooms": [], "why": "calling the robot over takes no room selection"}
+            return self.summon(request_id, now)
         if gesture == "cancel":
             if supplied:
                 return {"ok": False, "rooms": [], "why": "floor cancellation takes no room selection"}
@@ -1289,6 +1301,94 @@ class Pilot:
         self._remember_button_result(request_id, result, now, physical_clean=body)
         self.save()
         return result
+
+    # ---- called over for service ------------------------------------------------------------------------------
+    # A grown-up who has to change a brush or a filter asks the robot to come to them. It drives to the configured
+    # spot (no cleaning on the way) and stays there, doing nothing, for as long as it takes. The grown-up sends it
+    # home; seeing it back on the dock is what ends this. Nothing here ever sends it home or starts it.
+    def summon_text(self, state=None):
+        state = state or (self.D.get("summon") or {}).get("state")
+        return {"coming": "Robot is coming to the %s", "ready": "Robot ready in the %s"}.get(state, "%s") % (
+            SUMMON["name"] if SUMMON else "")
+
+    def summon_block(self, vs, incl, now):
+        """Why the robot cannot be called over right now, or None."""
+        if not SUMMON:
+            return "no service spot is set up for this robot"
+        if self.D.get("hands_off"):
+            return "the robot is %s" % self.D["hands_off"]
+        if self.other_map():
+            return "the robot is on another map (%s)" % self.other_map().strip()
+        work = self._button_work(vs, incl, now)
+        if work:
+            return "the robot is working (%s); call it when it is back on its dock" % work
+        if vs not in ("docked", "idle"):
+            return "the robot is %s" % vs
+        return None
+
+    def summon(self, request_id, now):
+        D = self.D
+        vs, incl = self.get(VAC).get("state"), self.get(IN_CLEAN).get("state")
+        cur = D.get("summon")
+        if cur:
+            result = {"ok": True, "action": "summon_" + cur["state"], "rooms": [], "why": self.summon_text()}
+            self._remember_button_result(request_id, result, now)
+            self.save()
+            return result
+        block = self.summon_block(vs, incl, now)
+        if block:
+            self.log("summon_refused", request_id=request_id, why=block)
+            return {"ok": False, "action": "summon_refused", "rooms": [], "why": block}
+        self.call("roborock.set_vacuum_goto_position", {"entity_id": VAC, "x": SUMMON["x"], "y": SUMMON["y"]})
+        D["summon"] = {"state": "coming", "since": now, "request_id": request_id, "from": vs, "moved": False}
+        D.pop("summon_last", None)
+        result = {"ok": True, "action": "summon_coming", "rooms": [], "why": self.summon_text()}
+        self._remember_button_result(request_id, result, now)
+        self.log("summon", request_id=request_id, x=SUMMON["x"], y=SUMMON["y"], place=SUMMON["name"], robot=vs)
+        self.save()
+        return result
+
+    def summon_tick(self, vs, now):
+        """Follow a called-over robot from the states it reports. -> True while it is out for service."""
+        D = self.D
+        cur = D.get("summon")
+        if not cur:
+            return False
+        status = self.get(STATUS).get("state") if STATUS else None
+        over = None
+        if cur["state"] == "coming":
+            if vs == "cleaning" or status == "going_to_target":
+                cur["moved"] = True
+            if vs == "error":
+                over = "it reported a fault on the way"
+            elif cur["moved"] and vs in ("idle", "paused"):
+                cur.update(state="ready", ready_since=now)
+                self.log("summon_ready", request_id=cur.get("request_id"), took_s=int(now - cur["since"]))
+            elif cur["moved"] and vs in ("docked", "returning"):
+                over = "it went back to its dock without getting there"
+            elif not cur["moved"] and now - cur["since"] > SUMMON_START_S:
+                over = "it never set off"
+            elif now - cur["since"] > SUMMON_ARRIVE_S:
+                over = "it had not arrived after %d minutes" % (SUMMON_ARRIVE_S // 60)
+        elif vs in ("docked", "returning", "cleaning"):
+            over = "sent home" if vs != "cleaning" else "started cleaning by hand"
+        if over:
+            failed = cur["state"] == "coming"
+            D["summon_last"] = {"ended": now, "why": over, "failed": failed, "state": cur["state"]}
+            D.pop("summon", None)
+            self.log("summon_failed" if failed else "summon_over", why=over, request_id=cur.get("request_id"))
+            return False
+        return True
+
+    def summon_public(self, vs, incl, now):
+        cur, last = self.D.get("summon") or {}, self.D.get("summon_last") or {}
+        block = None if cur else self.summon_block(vs, incl, now)
+        return {"configured": bool(SUMMON), "place": SUMMON["name"] if SUMMON else None,
+                "state": cur.get("state") or "none", "text": self.summon_text() if cur else "",
+                "since": cur.get("ready_since") or cur.get("since"), "can_summon": bool(SUMMON) and not cur and not block,
+                "why_not": block,
+                "last_problem": ("The robot did not come: " + last["why"]) if last.get("failed")
+                and now - last.get("ended", 0) < 3600 else None}
 
     def vacancy_doubt(self):
         """ha 14822: what says someone is, or may be, on this floor or crossing onto it, other than plain motion on an
@@ -2246,6 +2346,8 @@ class Pilot:
         if not q:
             return None
         item = q[0]
+        if self.D.get("summon"):
+            return "the robot is out for service (%s)" % self.summon_text()
         if now < item.get("next_attempt", 0):
             return "retrying at %s" % datetime.fromtimestamp(item["next_attempt"]).strftime("%H:%M")
         if now - self.D.get("pinned_at", 0) < PIN_SETTLE_S:
@@ -2668,6 +2770,7 @@ class Pilot:
         room = self.get(ROOM_SENSOR).get("state")
         incl = self.get(IN_CLEAN).get("state")
         self.track(vs, room, now)
+        self.summon_tick(vs, now)
         self.return_lights(vs, now)
         self.dinner_reopens()
         ph = D["phase"]
@@ -3256,6 +3359,8 @@ class Pilot:
                  **({"map_name": MAP_NAME, "map_selected": self.get(MAP_SELECT).get("state"),
                      "map_other": self.other_map()} if MAP_SELECT else {}),
                  "robot": vs, "robot_room": room, **info,
+                 **({"why": self.summon_text()} if D.get("summon") else {}),
+                 "summon": self.summon_public(vs, self.get(IN_CLEAN).get("state"), time.time()),
                  "groups": D.get("groups"), "gi": D.get("gi"),
                  "manual_queue": [{"request_id": x.get("id"), "gesture": x.get("gesture"),
                                    "source": x.get("source"),
