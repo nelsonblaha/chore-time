@@ -2877,7 +2877,7 @@ class Vacuum(unittest.TestCase):
 
     def test_a_standing_hold_starts_nothing_and_says_why_until_it_is_taken_out(self):
         va = self.va
-        self.addCleanup(setattr, va, "HOLD", {})
+        self.addCleanup(setattr, va, "HOLD", [])
         va.HOLD = {"why": "the robot left the room it was sent to; waiting for a grown-up to look"}
         self.S("binary_sensor.upstairs_motion_last_30_minutes", "off")
         self.p.D["visits"]["Living Room"] = self.now[0] - 4 * 86400      # overdue, and the floor has been empty
@@ -2885,11 +2885,22 @@ class Vacuum(unittest.TestCase):
         shown = [a[2] for a in self.posts if a[0] == va.PUBLISH][-1]
         self.assertEqual(shown["why"], "held: the robot left the room it was sent to; waiting for a grown-up to look")
         self.assertEqual((shown["hold"], self.p.D["phase"], self.p.D["last_event"]["action"]),
-                         (va.HOLD["why"], "idle", "hold"))
+                         ("the robot left the room it was sent to; waiting for a grown-up to look", "idle", "hold"))
         pressed = self.p.button_request({"gesture": "double", "rooms": ["Kitchen"], "request_id": "now-2"})
         self.assertEqual(pressed["action"], "clean_now_queued")          # a person's clean now is their word
         self.p.D["manual_queue"].clear()
-        va.HOLD = {}
+        iso = lambda secs: datetime.fromtimestamp(self.now[0] + secs).isoformat(timespec="seconds")
+        va.HOLD = [{"why": "later", "from": iso(3600), "until": iso(7200)},      # not yet
+                   {"why": "over", "until": iso(-60)},                           # already past
+                   {"why": "the house is being measured this morning", "from": iso(-60), "until": iso(600)}]
+        self.assertNotIn(va.CLEAN_SCRIPT, self.tick())
+        shown = [a[2] for a in self.posts if a[0] == va.PUBLISH][-1]
+        self.assertEqual(shown["why"], "held: the house is being measured this morning")
+        self.assertEqual(self.p.standing_hold(self.now[0] + 601), None)   # the window closes by itself
+        self.assertEqual(self.p.standing_hold(self.now[0] + 3601), "later")
+        va.HOLD = [{"why": "unreadable times still hold", "from": "Saturday"}]
+        self.assertEqual(self.p.standing_hold(self.now[0]), "unreadable times still hold")
+        va.HOLD = []
         self.assertIn(va.CLEAN_SCRIPT, self.tick())                       # lifted: the vacant floor is cleaned
         self.assertEqual(self.p.D["standing_hold"], False)
 
@@ -5741,6 +5752,13 @@ class ChoresFirst(Case):
         code, blocked = a.post("/api/start", {"kid": "ava", "chore": "kitchen"})
         self.assertEqual(code, 409, blocked)
         self.assertNotIn("ava", a.state()["active"])
+        # ... but getting dressed is not "another chore": a kid under a clean-up block can still say "I'm dressed"
+        self.assertEqual(a.post("/api/dress", {"by": "jordan", "on": True, "kids": ["ava"]})[0], 200)
+        code, dressed = a.post("/api/report", {"kid": "ava", "chore": "get_dressed", "feeling": "ok"})
+        self.assertEqual(code, 200, dressed)
+        self.assertEqual(a.post("/api/inspect", {"ref": dressed["event"]["id"], "by": "jordan", "ok": True})[0], 200)
+        self.assertTrue(a.state()["chores_first"]["ava"]["on"])        # and the clean-up block is still there after
+        self.assertEqual(a.post("/api/start", {"kid": "ava", "chore": "kitchen"})[0], 409)
         self.assertEqual(a.post("/api/start", {"kid": "ava", "chore": "cleanup_ava"})[0], 200)
         self.assertEqual(a.post("/api/spend", {"kid": "ava", "reward": "show"})[0], 409)
         self.assertEqual(a.post("/api/spend", {"kid": "max", "reward": "show", "with": ["ava"]})[0], 409)   # not by watching along

@@ -5914,16 +5914,21 @@ class H(BaseHTTPRequestHandler):
                 prefix_ = "" if packing_gate_["kid"] == kid_ else packing_gate_["name"] + ": "
                 return self.send(409, {"error": prefix_ + packing_gate_["message"],
                                        "packing_required": packing_gate_})
-            if gate_.get("on") and chore_ != gate_.get("chore") and not (chores.get(chore_) or {}).get("bedtime_ok"):
+            # Getting dressed is never "another chore": the dressing lock already puts it before everything, so no
+            # must-do, mandatory-room or evening-routine block may stop a kid saying "I'm dressed".
+            dressing_ = chore_ == "get_dressed"
+            if gate_.get("on") and chore_ != gate_.get("chore") and not dressing_ \
+                    and not (chores.get(chore_) or {}).get("bedtime_ok"):
                 return self.send(409, {"error": "%s first! Other chores come back at %s." % (gate_.get("name") or "Priority chore", gate_.get("until") or "the evening routine")})
             cleanup_gate_ = (st.get("chores_first") or {}).get(kid_) or {}
             cleanup_chore_ = cleanup_gate_.get("chore") or ("cleanup_" + str(kid_))
-            if cleanup_gate_.get("on") and chore_ != cleanup_chore_ \
+            if cleanup_gate_.get("on") and chore_ != cleanup_chore_ and not dressing_ \
                     and not (chores.get(chore_) or {}).get("bedtime_ok"):
                 return self.send(409, {"error": "%s first! Other chores come back when it passes inspection." %
                                                 (cleanup_gate_.get("name") or "Mandatory room")})
             routine_ = ((st.get("evening_routine") or {}).get(kid_) or {})
-            if (st.get("evening_routine_window") or {}).get("on") and routine_.get("due") and chore_ not in routine_.get("items", []):
+            if (st.get("evening_routine_window") or {}).get("on") and routine_.get("due") and not dressing_ \
+                    and chore_ not in routine_.get("items", []):
                 names_ = ["take a shower" if x == "shower" else "brush your teeth" for x in routine_["items"]]
                 return self.send(409, {"error": "First " + " and ".join(names_) + ". Then chores come back until bedtime."})
             ast_ = ((st.get("adult_first") or {}).get(chore_) or {})

@@ -196,7 +196,8 @@ def configure(v):
     ROOM_LEVEL_REQUESTS = bool(v.get("room_level_requests"))
     global EVENING_HOLD, HOLD
     EVENING_HOLD = dict(v.get("evening_hold") or {})
-    HOLD = dict(v.get("hold") or {})
+    held = v.get("hold") or []
+    HOLD = [dict(h) for h in ([held] if isinstance(held, dict) else held) if isinstance(h, dict) and h.get("why")]
     global LOCATOR_SENSOR
     LOCATOR_SENSOR = v.get("locator_sensor") or ROUTE_EVIDENCE_SENSOR   # where the robot is believed to be, for the words
 
@@ -233,7 +234,7 @@ VOICE = None          # optional robot voice-volume number: 0 at night, daytime 
 NIGHT = (20, 7)       # night hours: quietest suction, robot voice off
 LOCATOR_SENSOR = None  # the live locator's sensor (room, source, confidence): names the room in a fault sentence
 EVENING_HOLD = {}     # {"when": entity, "sun": "sun.sun", "from": "12:00", "until": "23:00", "why": words}
-HOLD = {}             # {"why": words}: the autopilot starts nothing by itself until this is taken out again
+HOLD = []             # [{"why": words, "from": local ISO time, "until": local ISO time}]: no starts by itself meanwhile
 
 
 def epoch(s):
@@ -2535,6 +2536,22 @@ class Pilot:
             done.pop(k)
         self.log("dinner_reopen", jobs=jobs)
 
+    def standing_hold(self, now):
+        """vacuum.hold: one {"why": ...} or a list of them, each optionally with "from" and/or "until" (local ISO
+        times, "2026-01-31T08:45"). -> the words of the first hold in force now, or None. A hold whose times cannot
+        be read is in force: someone meant a hold."""
+        for held in ([HOLD] if isinstance(HOLD, dict) else HOLD) or []:
+            if not held.get("why"):
+                continue
+            try:
+                start = datetime.fromisoformat(held["from"]).timestamp() if held.get("from") else None
+                end = datetime.fromisoformat(held["until"]).timestamp() if held.get("until") else None
+            except (TypeError, ValueError):
+                return str(held["why"])
+            if (start is None or now >= start) and (end is None or now < end):
+                return str(held["why"])
+        return None
+
     def evening_hold(self, now):
         """vacuum.evening_hold: while its `when` entity is on, from `from` (noon) until `until` (23:00) the autopilot
         starts nothing by itself, and with a `sun` entity only once the sun is down. For a house whose lamps are
@@ -2784,9 +2801,9 @@ class Pilot:
                              until=evening[0] if evening else None)
                 if evening:
                     info["evening_hold_until"] = evening[0]
-                # vacuum.hold {"why": ...}: a standing hold, set and lifted by hand in the config. Like the evening
-                # hold it stops only what the autopilot would start by itself; the status says why in those words.
-                standing = str(HOLD["why"]) if HOLD.get("why") else None
+                # vacuum.hold: holds set and lifted by hand in the config. Like the evening hold they stop only what
+                # the autopilot would start by itself; the status says why in the hold's own words.
+                standing = self.standing_hold(now)
                 info["hold"] = standing
                 if bool(standing) != bool(D.get("standing_hold")):
                     D["standing_hold"] = bool(standing)
