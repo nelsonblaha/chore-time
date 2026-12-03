@@ -2461,6 +2461,53 @@ def record_kid_display_presence(c, kid, ip, verified=False, now=None):
     return row
 
 
+DISPLAY_TAPS = {}   # display id -> when its last published touch was
+
+
+def record_display_taps(ip, events, now=None):
+    """display_taps: {"entity": "sensor.screen_tap_{id}", "event": ..., "words": ..., "valid_seconds": 120,
+    "min_seconds": 5, "kinds": ["hub"], "pages": ["/"]}. A touch on the kids' page of a room's own screen says
+    somebody is at that screen, in that room, now; who is nobody's business here. It is published to Home Assistant
+    as an unnamed observation: the room, the time and the configured words. Nothing of the page's own log goes with
+    it: no kid, no session, no PIN, not what was touched. The time is the server's, less how long before the batch
+    was sent the touch was by the screen's own clock (the page sends its log every few seconds)."""
+    spec = HOUSE.get("display_taps") or {}
+    display = display_for_ip(ip) if spec else None
+    if not display or display.get("kind") not in (spec.get("kinds") or ["hub"]):
+        return None
+    pages = spec.get("pages") or ["/"]
+    rows = [e for e in events if isinstance(e, dict) and type(e.get("t")) in (int, float)]
+    taps = [e["t"] for e in rows if e.get("ev") == "tap" and e.get("page") in pages]
+    if not taps:
+        return None
+    now = time.time() if now is None else float(now)
+    seen = now - min(max(0.0, max(e["t"] for e in rows) - max(taps)), 30.0)
+    if seen - DISPLAY_TAPS.get(display["id"], 0) < max(1, int(spec.get("min_seconds", 5))):
+        return None
+    DISPLAY_TAPS[display["id"]] = seen
+    place = HUBS.get(display["id"]) or (HOUSE.get("display_aliases") or {}).get(display["id"]) or {}
+    row = {"schema": 1, "source": str(spec.get("words") or "screen tap"), "room": display.get("room"),
+           "display_id": display["id"], "display_kind": display.get("kind"), "observed_at": round(seen, 1),
+           "valid_until": round(seen + max(10, min(900, int(spec.get("valid_seconds", 120)))), 1)}
+    if place.get("floorplan_room"):
+        row["floorplan_room"] = place["floorplan_room"]
+    ilog({"src": "display_tap", "display": display["id"], "room": row["room"], "at": row["observed_at"]})
+
+    def publish():
+        tok = ha_token()
+        try:
+            ha_post_state(str(spec.get("entity") or "sensor.screen_tap_{id}").format(id=display["id"]),
+                          time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(seen)),
+                          dict(row, device_class="timestamp", icon="mdi:gesture-tap",
+                               friendly_name="Screen tap: " + str(display["id"]).replace("_", " ")), tok)
+        except Exception as ex:  # noqa: BLE001
+            print("display tap state failed", display["id"], ex, flush=True)
+        if spec.get("event"):
+            ha_fire_event(spec["event"], row, tok)
+    threading.Thread(target=publish, daemon=True).start()
+    return row
+
+
 def peer_reset_display(ip):
     display = display_for_ip(ip)
     allowed = set(PEER_PIN_CFG.get("displays") or [])
@@ -5926,6 +5973,7 @@ class H(BaseHTTPRequestHandler):
             return self.send(409, {"error": ("" if k_ == b.get("kid") else nm_ + ": ") + msg_})
         if p == "/api/log":
             evs = b if isinstance(b, list) else [b]
+            record_display_taps(display_ip_, evs[:50])
             opened = {}
             for e in evs[:50]:
                 if isinstance(e, dict):

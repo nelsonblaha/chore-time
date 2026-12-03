@@ -4527,6 +4527,40 @@ class TwoHouseholds(Case):
         self.assertGreater(evidence["valid_until"], evidence["observed_at"])
         self.assertEqual(self.app.post("/api/start", {"kid": "zoe", "chore": "mom_dishes"})[0], 409)
 
+    def test_a_touch_on_a_rooms_screen_is_published_without_a_name(self):
+        s = self.s
+        s.HUBS["family_hub"] = {"ip": "127.0.0.1", "room": "family_room", "floorplan_room": "den"}
+        self.addCleanup(s.HOUSE.pop, "display_taps", None)
+        self.addCleanup(s.DISPLAY_TAPS.clear)
+        sent = []
+        self.addCleanup(setattr, s, "ha_post_state", s.ha_post_state)
+        self.addCleanup(setattr, s, "ha_fire_event", s.ha_fire_event)
+        done = threading.Event()
+        s.ha_post_state = lambda ent, state, attrs, tok: sent.append((ent, state, attrs))
+        s.ha_fire_event = lambda event, data, tok: (sent.append((event, data)), done.set())
+        batch = [{"ev": "tap", "page": "/", "t": 5000.0, "kid": "zoe", "sess": "abc", "target": "pin7", "x": 4, "y": 9},
+                 {"ev": "close_modal", "page": "/", "t": 5002.0, "kid": "zoe"}]
+        self.assertIsNone(s.record_display_taps("127.0.0.1", batch, now=9000))      # not configured: nothing
+        s.HOUSE["display_taps"] = {"entity": "sensor.screen_tap_{id}", "event": "screen_tap", "words": "child tap"}
+        row = s.record_display_taps("127.0.0.1", batch, now=9000)
+        self.assertEqual(row, {"schema": 1, "source": "child tap", "room": "family_room", "floorplan_room": "den",
+                               "display_id": "family_hub", "display_kind": "hub", "observed_at": 8998.0,
+                               "valid_until": 9118.0})                              # 2 s before the batch was sent
+        self.assertTrue(done.wait(5))
+        entity, state, attrs = sent[0]
+        self.assertEqual((entity, state[:19], attrs["device_class"]), ("sensor.screen_tap_family_hub",
+                                                                       datetime.fromtimestamp(8998, timezone.utc).isoformat()[:19], "timestamp"))
+        self.assertEqual(sent[1], ("screen_tap", row))
+        for word in ("zoe", "abc", "pin7"):                                         # nothing of the page's log goes out
+            self.assertNotIn(word, json.dumps(sent))
+        self.assertIsNone(s.record_display_taps("127.0.0.1", batch, now=9002))      # the same moment again: once
+        self.assertIsNone(s.record_display_taps("127.0.0.1", [{"ev": "load", "page": "/", "t": 6000.0}], now=9100))
+        self.assertIsNone(s.record_display_taps("127.0.0.1", [{"ev": "tap", "page": "/inspect", "t": 6000.0}], now=9100))
+        self.assertIsNone(s.record_display_taps("10.9.9.9", batch, now=9100))       # not a room's screen
+        code, _ = self.app.post("/api/log", [{"ev": "tap", "page": "/", "t": 7000.0}])
+        self.assertEqual(code, 200)
+        self.assertGreater(s.DISPLAY_TAPS["family_hub"], 9000)                      # the page's own log is the source
+
     def test_primary_home_switch_wins_over_a_remote_display_session(self):
         self.at("dad")
         self.s.HUBS["remote_hub"] = {"ip": "127.0.0.1", "room": "remote_room", "household": "mom"}
