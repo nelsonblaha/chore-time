@@ -3917,6 +3917,36 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.tick(1070)
         self.assertEqual(list(self.L.M[self.V][self.L.cell(31000, 30000)]), ["Den"])
 
+    def test_each_outing_is_scored_and_the_latest_is_published(self):
+        self.L = self.fresh()
+        self.ha[self.R] = lambda: {"state": "Kitchen"}
+        self.vac = {"state": "docked", "last_changed": self.iso(900)}
+        s = self.tick(990)
+        self.assertEqual((s["last_run"], s["runs_kept"]), (None, 0))
+        self.vac = {"state": "cleaning", "last_changed": self.iso(1000)}
+        for i, at in enumerate(range(1000, 1130, 10)):           # two minutes placed by its own word, moving
+            self.pos = (9100 + 300 * (i % 6), 10000)
+            self.tick(at)
+        self.pos = None
+        self.ha[self.R] = lambda: {"state": "unknown"}
+        for at in range(1130, 1500, 10):                         # then its position is gone: held, then doubted
+            self.tick(at)
+        self.vac = {"state": "docked", "last_changed": self.iso(1500)}
+        s = self.tick(1505)
+        run = s["last_run"]
+        self.assertEqual((s["runs_kept"], run["start"], run["end"], run["minutes"]), (1, 1000, 1490, 8.2))
+        self.assertEqual(list(run["rooms"]), ["Kitchen"])
+        self.assertTrue(0.5 < run["placed"] < 1 and run["placed"] == run["own_word"], run)
+        self.assertTrue(0.2 < run["doubted"] < 0.6, run)         # "cleaning" without moving: the doubt is on the board
+        self.assertEqual((run["by_others"], run["carried"], run["drawn"], run["contradicted_by"], run["corrections"],
+                          run["misses"]), (0.0, 0.0, 0.0, [], 0, 0))
+        self.assertEqual(self.L.M["_runs"][self.V], [run])
+        self.vac = {"state": "cleaning", "last_changed": self.iso(1600)}
+        self.tick(1600)
+        self.tick(1620)
+        self.vac = {"state": "docked", "last_changed": self.iso(1630)}
+        self.assertEqual(self.tick(1630)["runs_kept"], 1)        # half a minute out is not an outing worth a line
+
     def test_every_learned_cell_keeps_its_first_and_latest_day(self):
         L = self.fresh()
         real = self.loc.time.time

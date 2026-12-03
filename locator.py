@@ -106,6 +106,7 @@ LEVEL_MIN_SEEN = 20         # past samples with the robot in a place before the 
 LEVEL_ODDS = 1e-4           # how unlikely the window must be, by the level's own habit, to contradict the position
 LEVEL_BLOCK = 2000          # mm: the side of the blocks of the robot's map a level's habit is kept by
 LEVEL_HOLD_S = 1800         # a contradiction stands this long without being confirmed again
+RUNS_KEPT = 30              # outings kept on the scoreboard, per robot
 LEVEL_RUN_CAP = 40          # one run teaches a level's habit in one place at most this many samples
 LEARN_CONF = 0.7    # a fused estimate this sure teaches the room outlines
 PLAN_TTL = 15       # a direct plan-coordinate fix is intentionally short lived
@@ -508,6 +509,7 @@ class Locator:
         self.carry = {}         # vacuum -> (room, at, source): its last placing by something other than itself
         self.contra = {}        # vacuum -> why a watched level contradicts where the robot says it is
         self.run_doubt = {}     # vacuum -> its position was doubted or corrected at some point in this run
+        self.run = {}           # vacuum -> the tally of the outing it is on (score)
         self.levelwin = {}      # (vacuum, level entity) -> [(at, raised, place)] this run's recent samples
         self.levelrun = {}      # vacuum -> {entity: {place: [raised, samples]}} this run, not yet added to the habit
         self.room_since = {}    # vacuum -> (the robot's own room report, since when it has read that)
@@ -1506,12 +1508,60 @@ class Locator:
                            plan_inside=self.plan_inside.get(vac) if self.plan_room.get(vac) else None)
             elif final_room != "unknown":
                 loc["plan_why"] = self.plan_why.get(vac)
+            self.score(vac, st, loc, now)
             self.publish(vac, rc, loc, st, since, now)
         if changed or self.dirty:
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(self.M))
             tmp.replace(self.path)
             self.dirty = False
+
+    def score(self, vac, st, loc, now):
+        """The scoreboard: for each outing, how long the robot was out and for what share of that time it was placed
+        in a room at all, drawn on the plan, placed on its own word alone, placed by something else, carried, and
+        doubted; which rooms; what contradicted it; and what people corrected. Kept with the map (`_runs`), the
+        latest published as `last_run`: the plain measure of whether locating is getting better."""
+        run = self.run.get(vac)
+        tally = (self.M.get("_score") or {}).get(vac) or {}
+        if st in DOCK_STATES:
+            if run:
+                self.run.pop(vac)
+                if run["s"] >= 60:
+                    share = lambda key: round(run[key] / run["s"], 2)
+                    runs = self.M.setdefault("_runs", {}).setdefault(vac, [])
+                    runs.append({"start": int(run["start"]), "end": int(run["last"]), "minutes": round(run["s"] / 60, 1),
+                                 "placed": share("placed"), "drawn": share("drawn"), "own_word": share("own"),
+                                 "by_others": share("others"), "carried": share("carried"), "doubted": share("doubted"),
+                                 "rooms": {room: round(sec / 60, 1) for room, sec in sorted(run["rooms"].items())},
+                                 "contradicted_by": run["by"],
+                                 "corrections": tally.get("corrections", 0) - run["corrections"],
+                                 "misses": tally.get("misses", 0) - run["misses"]})
+                    del runs[:-RUNS_KEPT]
+                    self.dirty = True
+            return
+        if not run:
+            run = self.run[vac] = {"start": now, "last": now, "s": 0.0, "placed": 0.0, "drawn": 0.0, "own": 0.0,
+                                   "others": 0.0, "carried": 0.0, "doubted": 0.0, "rooms": {}, "by": [],
+                                   "corrections": tally.get("corrections", 0), "misses": tally.get("misses", 0)}
+        dt = min(max(now - run["last"], 0.0), 60.0)       # a gap in the ticks is not time that was watched
+        run["last"] = now
+        run["s"] += dt
+        room, source = loc.get("room"), loc.get("source")
+        if room and room != "unknown":
+            run["placed"] += dt
+            run["rooms"][room] = run["rooms"].get(room, 0.0) + dt
+            if source == "carried":
+                run["carried"] += dt
+            elif source in OWN or (source == "fused" and loc.get("fused_from") in OWN):
+                run["own"] += dt
+            else:
+                run["others"] += dt
+        if loc.get("plan_x") is not None:
+            run["drawn"] += dt
+        if loc.get("position_suspect"):
+            run["doubted"] += dt
+        if loc.get("contradicted_by") and loc["contradicted_by"] not in run["by"]:
+            run["by"].append(loc["contradicted_by"])
 
     def publish(self, vac, rc, loc, st, since, now=None):
         ent = rc.get("publish")
@@ -1536,6 +1586,8 @@ class Locator:
                  "position_suspect": loc.get("position_suspect"),
                  "carried_from": loc.get("carried_from"), "carried_since": loc.get("carried_since"),
                  "contradicted_by": loc.get("contradicted_by"), "contradiction": loc.get("contradiction"),
+                 "last_run": (((self.M.get("_runs") or {}).get(vac) or [None])[-1]),
+                 "runs_kept": len((self.M.get("_runs") or {}).get(vac) or []),
                  "independent_confirmations": loc.get("independent_confirmations"), "disputed": loc.get("disputed"),
                  "corrections": ((self.M.get("_score") or {}).get(vac) or {}).get("corrections", 0),
                  "correction_misses": ((self.M.get("_score") or {}).get(vac) or {}).get("misses", 0),
