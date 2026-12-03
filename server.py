@@ -5776,9 +5776,26 @@ class H(BaseHTTPRequestHandler):
             room_ = str(b.get("room") or "").strip()[:40]
             if b.get("by") not in insp or vac_ not in robots_ or not room_:
                 return self.send(400, {"error": "need by (a grown-up), vacuum and room"})
-            globals().setdefault("LOCATOR_TRUTH", []).append({"vacuum": vac_, "room": room_, "at": time.time()})
-            ilog({"src": "locator", "action": "robot_seen", "vacuum": vac_, "room": room_, "by": b["by"]})
-            return self.send(200, {"ok": True})
+            # the room may be the robot's own room name or the floor-plan id mapped to it (room_ids); `at` is when the
+            # robot was seen there (epoch seconds, up to half an hour back): people report a minute or two after looking
+            rc_ = ((HOUSE.get("robot_locator") or {}).get("robots") or {})[vac_]
+            names_ = set(rc_.get("room_ids") or {}) | set(rc_.get("plan_rooms") or {})
+            for section_ in [HOUSE.get("vacuum"), HOUSE.get("vacuum_upstairs")] + list(HOUSE.get("vacuum_more") or []):
+                if isinstance(section_, dict) and section_.get("vacuum") == vac_:
+                    names_ |= set(section_.get("segments") or {})
+            room_ = {v: k for k, v in (rc_.get("room_ids") or {}).items()}.get(room_, room_)
+            if names_ and room_ not in names_:
+                return self.send(400, {"error": "unknown room for this robot", "rooms": sorted(names_)})
+            try:
+                at_ = float(b.get("at") or time.time())
+            except (TypeError, ValueError):
+                return self.send(400, {"error": "at must be epoch seconds"})
+            if not time.time() - 1800 <= at_ <= time.time() + 5:
+                return self.send(400, {"error": "at must be within the last half hour"})
+            globals().setdefault("LOCATOR_TRUTH", []).append({"vacuum": vac_, "room": room_, "at": min(at_, time.time()),
+                                                              "by": b["by"]})
+            ilog({"src": "locator", "action": "robot_seen", "vacuum": vac_, "room": room_, "by": b["by"], "at": at_})
+            return self.send(200, {"ok": True, "vacuum": vac_, "room": room_, "at": at_})
         if p == "/api/room_eye/label":   # a grown-up names a spot the camera found, and says if it's a vacuum hazard
             import room_eye
             if b.get("by") not in insp or not room_eye.EYE:

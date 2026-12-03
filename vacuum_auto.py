@@ -190,6 +190,8 @@ def configure(v):
     ROOM_LEVEL_REQUESTS = bool(v.get("room_level_requests"))
     global EVENING_HOLD
     EVENING_HOLD = dict(v.get("evening_hold") or {})
+    global LOCATOR_SENSOR
+    LOCATOR_SENSOR = v.get("locator_sensor") or ROUTE_EVIDENCE_SENSOR   # where the robot is believed to be, for the words
 
 
 # A PERSON coming onto this floor vs the robot tripping sensors: the robot sets off random sensors one at a time;
@@ -222,6 +224,7 @@ SEG_LIGHTS = {}   # segment -> room light-mode selects, lit white while the robo
 NIGHT_CARPET_OFF = False   # turn the robot's Carpet Boost off at night (vacuum.night_carpet_boost_off)
 VOICE = None          # optional robot voice-volume number: 0 at night, daytime level restored in the morning
 NIGHT = (20, 7)       # night hours: quietest suction, robot voice off
+LOCATOR_SENSOR = None  # the live locator's sensor (room, source, confidence): names the room in a fault sentence
 EVENING_HOLD = {}     # {"when": entity, "sun": "sun.sun", "from": "12:00", "until": "23:00", "why": words}
 
 
@@ -2857,6 +2860,30 @@ class Pilot:
                 "battery %d%%" % n["battery"] if n.get("battery") is not None else None]
         return "".join(" · " + b for b in bits if b)
 
+    def believed_room(self, now=None):
+        """Where the locator believes the robot is, as words for a sentence a person acts on: the room with how it
+        knows and how sure it is, or the last room with its age once that reading has expired. None without a
+        locator or a room. The robot's own room sensor can flip at the instant of an error, so it is not used here."""
+        if not LOCATOR_SENSOR:
+            return None
+        raw = self.get(LOCATOR_SENSOR)
+        attrs, room = raw.get("attributes") or {}, raw.get("state")
+        if room in (None, "", "unknown", "unavailable"):
+            return None
+        now = time.time() if now is None else now
+        how = {"map": "the robot's own map", "position": "the robot's own position", "fused": "other sensors",
+               "dock": "on its dock"}.get(attrs.get("source"), "locator")
+        seen, expires, sure = attrs.get("observed_at"), attrs.get("expires_at"), attrs.get("confidence")
+        numeric = lambda value: type(value) in (int, float) and math.isfinite(value)
+        if numeric(expires) and now >= expires and numeric(seen):
+            return "last placed in %s %d min ago" % (room, max(1, round((now - seen) / 60)))
+        text = "in %s (%s" % (room, how)
+        if numeric(sure):
+            text += ", %d%% sure" % round(100 * sure)
+        if attrs.get("stalled") or (numeric(attrs.get("still_s")) and attrs["still_s"] >= 180):
+            text += ", not moved for %d min" % round(attrs["still_s"] / 60)
+        return text + ")"
+
     def doing(self, D, vs):
         """one sentence: what a run is doing now"""
         ph = D["phase"]
@@ -2876,8 +2903,10 @@ class Pilot:
             if vs == "error" and D.get("explore"):
                 return tag + "the robot reported an error during the tidiness check"
             if D.get("trouble") and vs in ("error", "idle"):
+                believed = self.believed_room()
                 where = D.get("cur") or self.get(ROOM_SENSOR).get("state")
-                where = " in " + where if where not in (None, "", "unknown", "unavailable") else ""
+                where = " " + believed if believed else \
+                    " in " + where if where not in (None, "", "unknown", "unavailable") else ""
                 return "stopped%s after the robot reported %s: the run ends once it is back on its dock%s" % (
                     where, D["trouble"], togo.replace(",", "; it had", 1) if togo else "")
             return "run under way: the robot is %s%s" % (vs, togo)

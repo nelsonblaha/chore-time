@@ -1432,6 +1432,26 @@ class HubChildSessions(Case):
 
 
 # ---------------------------------------------------------------- who may do what
+class RobotSeen(Case):
+    """A grown-up says where a robot really is: by its own room name or the floor-plan id, now or a little ago."""
+
+    def test_robot_seen_takes_room_names_or_ids_and_a_recent_time(self):
+        self.s.__dict__["LOCATOR_TRUTH"] = []
+        self.addCleanup(self.s.__dict__.pop, "LOCATOR_TRUTH", None)
+        ago = time.time() - 120
+        code, reply = self.app.post("/api/robot_seen", {"by": "jordan", "vacuum": "vacuum.downstairs_robot",
+                                                         "room": "lounge", "at": ago})
+        self.assertEqual((code, reply["room"], reply["at"]), (200, "Lounge", ago))
+        self.assertEqual((self.s.LOCATOR_TRUTH[-1]["room"], self.s.LOCATOR_TRUTH[-1]["by"]), ("Lounge", "jordan"))
+        self.assertEqual(self.app.post("/api/robot_seen", {"by": "jordan", "room": "Kitchen"})[0], 200)
+        code, reply = self.app.post("/api/robot_seen", {"by": "jordan", "room": "Garage"})
+        self.assertEqual(code, 400)
+        self.assertIn("Kitchen", reply["rooms"])
+        self.assertEqual(self.app.post("/api/robot_seen", {"by": "jordan", "room": "Kitchen",
+                                                            "at": time.time() - 7200})[0], 400)
+        self.assertEqual(self.app.post("/api/robot_seen", {"by": "ava", "room": "Kitchen"})[0], 400)
+
+
 class SharedVsExclusive(Case):
     def test_stopped_work_after_a_turn_in_withdraws_the_stale_report_and_resumes(self):
         self.assertEqual(self.app.post("/api/start", {"kid": "max", "chore": "kitchen"})[0], 200)
@@ -2855,6 +2875,23 @@ class Vacuum(unittest.TestCase):
         self.assertIn(va.CLEAN_SCRIPT, self.tick())                       # the hold is over: the vacant floor is cleaned
         self.assertFalse(self.p.D["evening_hold"])
 
+    def test_a_fault_sentence_names_the_room_the_locator_believes(self):
+        va = self.va
+        self.addCleanup(setattr, va, "LOCATOR_SENSOR", va.LOCATOR_SENSOR)
+        va.LOCATOR_SENSOR = "sensor.robot_room_live"
+        self.p.D.update(phase="running", cur="Kitchen", trouble="error", groups=[{"mode": "vacuum", "rooms": ["Kitchen"]}],
+                        gi=0, run_started=self.now[0] - 600)
+        self.S("sensor.robot_room_live", "Living Room", source="position", confidence=0.82,
+               observed_at=self.now[0] - 5, expires_at=self.now[0] + 55, still_s=600, stalled=False)
+        self.assertEqual(self.p.doing(self.p.D, "error"),
+                         "stopped in Living Room (the robot's own position, 82% sure, not moved for 10 min) after the "
+                         "robot reported error: the run ends once it is back on its dock")
+        self.S("sensor.robot_room_live", "Living Room", source="position", confidence=0.82,
+               observed_at=self.now[0] - 600, expires_at=self.now[0] - 540)
+        self.assertIn("stopped last placed in Living Room 10 min ago after", self.p.doing(self.p.D, "error"))
+        self.S("sensor.robot_room_live", "unknown")
+        self.assertIn("stopped in Kitchen after", self.p.doing(self.p.D, "error"))     # no locator room: as before
+
     def test_an_evening_hold_needs_its_season_and_the_sun_down(self):
         va = self.va
         self.addCleanup(setattr, va, "EVENING_HOLD", {})
@@ -3497,6 +3534,52 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.L.train(self.V, "binary_sensor.den_motion", "motion", "Family Room", self.now, reading="on", map_xy=(1, 2))
         row = json.loads(self.L.training_path.read_text().splitlines()[-1])
         self.assertEqual(row["activity"], doing)
+
+    def test_a_stopped_robot_explains_no_motion_and_a_moving_one_does(self):
+        rc = self.g["HOUSE"]["robot_locator"]["robots"][self.V]
+        rc["motion"] = {"binary_sensor.kitchen_motion": "Kitchen"}
+        seen = {"state": "off"}
+        self.ha["binary_sensor.kitchen_motion"] = lambda: seen
+        self.L.room_empty = lambda *a, **k: True
+        self.pos = (10000, 10000)
+        self.vac = {"state": "error", "last_changed": self.iso(900)}
+        self.tick(1000)
+        seen["state"] = "on"                                   # someone walks up to the stuck robot
+        self.assertEqual(self.tick(1005)["explains"], {})
+        seen["state"] = "off"
+        self.vac = {"state": "returning", "last_changed": self.iso(1006)}
+        self.tick(1010)
+        seen["state"] = "on"                                   # now it is driving: the sensor may well be seeing it
+        self.assertIn("binary_sensor.kitchen_motion", self.tick(1015)["explains"])
+
+    def test_a_position_that_stands_still_while_cleaning_is_called_out(self):
+        self.ha[self.R] = lambda: {"state": "Kitchen"}
+        self.pos = (10000, 10000)
+        self.vac = {"state": "cleaning", "last_changed": self.iso(900)}
+        first = self.tick(1000)
+        self.assertEqual((first["still_s"], first["stalled"]), (0, False))
+        self.pos = (10080, 10040)                              # jitter within a hand's width is not movement
+        for at in range(1020, 1200, 20):
+            s = self.tick(at)
+        self.assertEqual((s["still_s"], s["stalled"]), (180, True))
+        self.pos = (10900, 10000)                              # it drives on
+        s = self.tick(1220)
+        self.assertEqual((s["still_s"], s["stalled"]), (0, False))
+        self.vac = {"state": "docked", "last_changed": self.iso(1230)}
+        self.assertIsNone(self.tick(1240)["still_s"])
+
+    def test_a_late_correction_still_teaches_a_robot_that_has_not_moved_and_is_kept_as_a_case(self):
+        self.pos = (10000, 10000)
+        self.vac = {"state": "error", "last_changed": self.iso(900)}
+        self.assertEqual(self.tick(1000)["state"], "Kitchen")
+        self.tick(1100)
+        self.g["LOCATOR_TRUTH"] = [{"vacuum": self.V, "room": "Den", "at": 1010, "by": "jordan"}]   # seen 90 s ago
+        s = self.tick(1100.5)
+        self.assertEqual(self.L.M[self.V][self.L.cell(10000, 10000)].get("Den"), 3)
+        self.assertEqual((s["corrections"], s["correction_misses"]), (1, 1))
+        case = json.loads(self.L.corrections_path.read_text().splitlines()[-1])
+        self.assertEqual((case["said"], case["believed"], case["miss"], case["robot_stayed_put"], case["by"]),
+                         ("Den", "Kitchen", True, True, "jordan"))
 
     def test_one_radar_never_creates_a_global_plan_transform(self):
         self.L.xy[self.V] = ((4, 6), self.now)

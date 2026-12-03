@@ -35,6 +35,9 @@ fixed points, each room's learned floor against its outline (plan_source room_an
 and mirror), and "plan_floor" ([x0, y0, x1, y1] or an outline) bounds the floor. A drawing position is published only
 when its fit is tight enough, it is on the floor, and it is in or within plan_margin of the room the robot is in;
 otherwise plan_x/plan_y are empty and plan_why says why.
+`still_s` is how long the robot's own position has not moved while it is out, and `stalled` is true once it has
+"cleaned" without moving for three minutes (stuck, or its position has frozen). A robot that is not moving explains no
+motion sensor, camera motion, moving radar target or sound: those are a person.
 "activity" ({"status": entity, "mop_mode": entity, ...}) names what else describes what the robot is doing; with its
 state and suction level it is published as `activity` and written on every training pair, so anything that hears or
 senses the robot can be judged against how loud and how wet it was at that moment.
@@ -57,7 +60,10 @@ HOLD_S = 300        # while cleaning, a blank map room keeps the last room seen 
 HEARTBEAT_S = 30    # re-send an unchanged sensor this often
 AWAY_STATES = ("returning", "paused", "idle", "error")
 DOCK_STATES = ("docked", "charging")
-STAMPS = ("observed_at", "expires_at", "published_at", "held_since", "evidence")
+MOVING_STATES = ("cleaning", "returning")
+STILL_MAP = 150     # map units (mm): the robot's own position within this of where it was has not moved
+STALLED_S = 180     # "cleaning" with a position that has not moved this long: stuck, or its position has frozen
+STAMPS = ("observed_at", "expires_at", "published_at", "held_since", "evidence", "still_s")
 # --- fusion: every live source is evidence; each source's trust is learned from moments the answer is known
 WINDOW_S = 60       # evidence older than this is ignored (the same minute a position fix is trusted)
 HALF_S = 30         # evidence counts half as much every 30 s
@@ -244,6 +250,7 @@ class Locator:
         self.sensorprev = {}    # radar/audio entity -> last normalized reading
         self.plan = {}          # vacuum -> newest direct drawing-coordinate fix
         self.plan_why = {}      # vacuum -> why no drawing position was published this tick
+        self.still = {}         # vacuum -> ((x, y), since): where its own position last moved from
         self.act = {}           # vacuum -> what the robot is doing this tick (state, suction, mop...): context for every sensor
         self.anchor = {}        # vacuum -> (fitted at, room-anchored model or None)
         self.learned = {}       # vacuum -> when the fused estimate last taught the outlines
@@ -252,6 +259,8 @@ class Locator:
         self.pub_at = {}        # vacuum -> when it was last sent
         self.dirty = False      # calibration changed outside the ordinary outline-learning path
         self.training_path = g["DATA"] / "robot-location-training.jsonl"
+        self.corrections_path = g["DATA"] / "robot-location-corrections.jsonl"
+        self.believed = {}      # vacuum -> what was last published (room, source, confidence, at)
 
     def position(self, vac):
         return robot_position(self.g, self.tok, vac)
@@ -505,7 +514,7 @@ class Locator:
         return value / 2.54 if unit == "cm" else value / 25.4 if unit == "mm" else \
             value * 39.37 if unit == "m" else value * 12 if unit == "ft" else value
 
-    def radar(self, vac, rc, loc, now):
+    def radar(self, vac, rc, loc, now, robot_moving=True):
         for entity, spec in (rc.get("radars") or {}).items():
             cfg = {"room": spec} if isinstance(spec, str) else spec
             if not isinstance(cfg, dict) or not all(key in cfg for key in ("room", "x", "y", "direction")):
@@ -522,6 +531,8 @@ class Locator:
             self.sensorprev["radar:" + entity] = snap
             if not changed or not present or distance is None:
                 continue
+            if not robot_moving and (moving or not still):
+                continue   # a stopped robot can only be a still target
             room = loc.get("room")
             allowed = cfg.get("rooms") or [cfg.get("room")]
             if room not in allowed or not self.room_empty(rc, room, now, cfg.get("occupancy_room")):
@@ -609,13 +620,16 @@ class Locator:
                 found, votes = self.classify(vac, *xy)
                 if found:
                     self.add(vac, "position", "position", found, now)
+        # A robot that is not moving trips nothing: motion, a camera's motion event, a radar's moving target or a
+        # rise in sound while it sits stopped is a person (or nothing), never the robot.
+        moving = st in MOVING_STATES
         for ent, room in (rc.get("motion") or {}).items():
             if ent in (rc.get("radars") or {}):
                 continue
             s_ = self.g["ha_get"](ent, self.tok).get("state")
             rising = s_ == "on" and self.mprev.get("f:" + ent) == "off"
             self.mprev["f:" + ent] = s_
-            if rising and self.room_empty(rc, room, now):
+            if rising and moving and self.room_empty(rc, room, now):
                 self.add(vac, ent, "motion", room, now, reading="on", location_source=(loc or {}).get("source"))
         for ent, room in (rc.get("cameras") or {}).items():
             s_ = self.g["ha_get"](ent, self.tok)
@@ -623,11 +637,12 @@ class Locator:
             new = v not in (None, "unknown", "unavailable") and self.camprev.get(ent) not in (None, v)
             self.camprev[ent] = v
             event_type = (s_.get("attributes") or {}).get("event_type")
-            if new and self.room_empty(rc, room, now) and event_type in ("camera_motion", "camera_sound"):
+            if new and moving and self.room_empty(rc, room, now) and event_type in ("camera_motion", "camera_sound"):
                 self.add(vac, ent, "camera", room, now, reading=event_type,
                          location_source=(loc or {}).get("source"))
-        self.radar(vac, rc, loc or {}, now)
-        self.audio(vac, rc, loc or {}, now)
+        self.radar(vac, rc, loc or {}, now, moving)
+        if moving:
+            self.audio(vac, rc, loc or {}, now)
         self.ev[vac] = [e for e in self.ev.get(vac) or [] if now - e["at"] <= WINDOW_S and e["at"] >= since]
         # a known-answer moment: the robot's map room and its learned position agree right now
         m = [e for e in self.ev[vac] if e["src"] == "map" and e["at"] == now]
@@ -768,12 +783,35 @@ class Locator:
             vac = t["vacuum"]
             if vac not in self.cfg:
                 continue
-            self.grade(vac, t["room"], t.get("at", now))
+            at = t.get("at", now)
+            self.grade(vac, t["room"], at)
             xy = (self.xy.get(vac) or (None, 0))
-            if xy[0] and abs(xy[1] - t.get("at", now)) <= TRUTH_SLACK_S:
+            mark = self.still.get(vac)
+            believed = self.believed.get(vac) or {}
+            stayed = bool(mark and mark[1] <= at and xy[0] and now - xy[1] <= POS_TTL
+                          and self.g["ha_get"](vac, self.tok).get("state") not in MOVING_STATES)
+            if xy[0] and abs(xy[1] - at) <= TRUTH_SLACK_S:
                 for _ in range(3):
                     self.learn(vac, *xy[0], t["room"])
-            self.add(vac, "person", "person", t["room"], t.get("at", now))
+            elif stayed:                      # reported late, but the robot has not moved since before it was seen
+                for _ in range(3):
+                    self.learn(vac, *mark[0], t["room"])
+            self.add(vac, "person", "person", t["room"], now if stayed else at)
+            # every correction is kept with what the locator believed: a miss is a training case, not an average
+            row = {"t": round(at, 3), "reported_at": round(now, 3), "robot": vac, "said": t["room"], "by": t.get("by"),
+                   "believed": believed.get("room"), "source": believed.get("source"),
+                   "confidence": believed.get("confidence"), "believed_at": believed.get("at"),
+                   "map_xy": list(xy[0]) if xy[0] else None, "robot_stayed_put": stayed,
+                   "miss": believed.get("room") not in (None, "unknown", t["room"])}
+            score = self.M.setdefault("_score", {}).setdefault(vac, {"corrections": 0, "misses": 0})
+            score["corrections"] += 1
+            score["misses"] += 1 if row["miss"] else 0
+            score["last"] = row
+            try:
+                with self.corrections_path.open("a", encoding="utf-8") as out:
+                    out.write(json.dumps(row, separators=(",", ":"), default=str) + "\n")
+            except OSError as ex:
+                print("locator correction write failed", ex, flush=True)
             changed = True
         return changed
 
@@ -842,6 +880,17 @@ class Locator:
                     changed = True
             if self.xy.get(vac) and now - self.xy[vac][1] <= POS_TTL:
                 loc["xy"] = self.xy[vac][0]
+            # how long the robot's own position has stood still while it is out: a robot that says it is cleaning
+            # but has not moved for minutes is stuck, or its position has stopped updating; either way its room and
+            # position are no longer a live reading, and the published sensor says so
+            if st in DOCK_STATES or not self.xy.get(vac):
+                self.still.pop(vac, None)
+            else:
+                here, mark = self.xy[vac][0], self.still.get(vac)
+                if not mark or math.hypot(here[0] - mark[0][0], here[1] - mark[0][1]) > STILL_MAP:
+                    self.still[vac] = (here, self.xy[vac][1])
+                loc["still_s"] = int(now - self.still[vac][1])
+                loc["stalled"] = bool(st == "cleaning" and loc["still_s"] >= STALLED_S)
             final_room = loc["room"]
             loc["explains"] = self.explains(vac, final_room, now) if final_room != "unknown" else {}
             plan = self.plan_position(vac, final_room, now) if final_room != "unknown" else None
@@ -875,6 +924,9 @@ class Locator:
                  "plan_x": loc.get("plan_x"), "plan_y": loc.get("plan_y"),
                  "plan_source": loc.get("plan_source"), "plan_at": int(loc["plan_at"]) if loc.get("plan_at") else None,
                  "plan_model": loc.get("plan_model"), "plan_why": loc.get("plan_why"),
+                 "still_s": loc.get("still_s"), "stalled": loc.get("stalled"),
+                 "corrections": ((self.M.get("_score") or {}).get(vac) or {}).get("corrections", 0),
+                 "correction_misses": ((self.M.get("_score") or {}).get(vac) or {}).get("misses", 0),
                  "reliability": {k: round((v[0] + 1) / (v[1] + 2), 2) for k, v in ((self.M.get("_rel") or {}).get(vac) or {}).items()},
                  "learned_cells": len(cells), "learned_points": sum(sum(c.values()) for c in cells.values())}
         sig = json.dumps([loc["room"], {k: v for k, v in attrs.items() if k not in STAMPS}], sort_keys=True, default=str)
@@ -887,6 +939,8 @@ class Locator:
             print("locator publish failed", ex, flush=True)
             return
         self.pub[vac], self.pub_at[vac] = sig, now
+        self.believed[vac] = {"room": loc["room"], "source": loc["source"], "confidence": loc.get("confidence"),
+                              "at": int(now)}
 
 
 def run(g):
