@@ -3725,8 +3725,9 @@ DEMO_FREE_TEXT = ("note", "note_by", "rest_note", "feedback", "leftover_note", "
 
 
 def demo_attrs(attrs):
-    """sensor.chore_state for a visitor's demo (house.json demo_state names the sensor): no free text written by
-    the family, no other household, no where-the-kids-are, no addresses for letters, nothing a screen didn't show"""
+    """A state as a visitor's demo may show it: no free text, no other household, no where-the-kids-are, no addresses
+    for letters, nothing a screen didn't show. Only ever applied to the made-up family (tools/export_demo.py): a
+    running house publishes demo_fixture(), and its own state is never passed through here on the way to a visitor."""
     d = json.loads(json.dumps({k: v for k, v in attrs.items() if k not in DEMO_DROP}, default=str))
     d["friendly_name"] = "Chore demo state"
     c = d.get("config") or {}
@@ -3762,6 +3763,67 @@ def demo_attrs(attrs):
     return d
 
 
+DEMO_FIXTURE = {"attrs": None, "started": 0.0, "tries": 0}
+DEMO_RETRY_S = 600
+DEMO_REPOST_S = 600    # Home Assistant forgets posted states when it restarts
+
+
+def build_demo_fixture():
+    """Run tools/export_demo.py in a child process: it seeds the made-up family into a temporary folder, runs the app
+    on it and writes that family's state. The child gets none of this house's environment."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        out = Path(d) / "state.json"
+        env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")}
+        subprocess.run([sys.executable, str(HERE / "tools" / "export_demo.py"), "--state-file", str(out)],
+                       env=env, cwd=str(HERE), timeout=180, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return json.loads(out.read_text())
+
+
+def demo_fixture(build=None):
+    """What a visitor's demo shows (house.json demo_state): the made-up family, never this house. The state of the
+    real family is not an input here, so there is nothing to strip and nothing a missed field could let through.
+    Built once per start, in the background; None until it is ready."""
+    if os.environ.get("CHORE_DEMO"):     # the child that builds the fixture is itself a demo: it never builds one
+        return None
+    if DEMO_FIXTURE["attrs"] is not None:
+        return DEMO_FIXTURE["attrs"]
+    now = time.time()
+    if now - DEMO_FIXTURE["started"] < DEMO_RETRY_S:
+        return None
+    DEMO_FIXTURE["started"] = now
+    DEMO_FIXTURE["tries"] += 1
+
+    def run():
+        try:
+            DEMO_FIXTURE["attrs"] = (build or build_demo_fixture)()
+        except Exception as ex:  # noqa: BLE001
+            print("demo fixture build failed", type(ex).__name__, flush=True)
+    threading.Thread(target=run, name="demo-fixture", daemon=True).start()
+    return None
+
+
+def ha_remove_state(ent, tok):
+    """Take a state this app posted out of Home Assistant (a part sensor that is no longer used)."""
+    if not HA_URL:
+        return None
+    try:
+        AUTHORITY.require_effect()
+    except FencedError:
+        return None
+    req = urllib.request.Request(f"{HA_URL}/api/states/{ent}", headers={"Authorization": f"Bearer {tok}"}, method="DELETE")
+    try:
+        urllib.request.urlopen(req, timeout=10).read()
+        return True
+    except urllib.error.HTTPError as ex:
+        if ex.code == 404:
+            return False
+        raise
+
+
+STALE_PARTS_MAX = 40   # how far past the last part to look for leftovers of an older, longer publication
+
+
 HA_STATE_ATTR_TARGET = 12000   # Recorder rejects one entity's attributes at 16,384 bytes; retain ample JSON overhead.
 
 
@@ -3790,11 +3852,13 @@ def chunked_state_payload(attrs, attr_target=HA_STATE_ATTR_TARGET):
     return revision, chunks
 
 
-def publish_chunked_state(entity, attrs, tok, guard_key, manifest_fields=None):
+def publish_chunked_state(entity, attrs, tok, guard_key, manifest_fields=None, clear_stale=False):
     """Publish UI state without creating an oversized Recorder attribute row.
 
     Returns False when the content is unchanged. Part entities are opaque
     transport; the named entity is a small, stable manifest and action receipt.
+    clear_stale: the first publication after a start also removes part sensors beyond the last one, so an older,
+    longer publication under the same name cannot linger with different content.
     """
     revision, chunks = chunked_state_payload(attrs)
     content_changed = GUARD.get(guard_key) != revision
@@ -3818,6 +3882,10 @@ def publish_chunked_state(entity, attrs, tok, guard_key, manifest_fields=None):
         GUARD[guard_key + "_manifest"] = manifest_sig
     if content_changed:
         GUARD[guard_key] = revision
+    if clear_stale and not GUARD.get(guard_key + "_cleared"):
+        for i in range(total + 1, total + 1 + STALE_PARTS_MAX):
+            ha_remove_state(f"sensor.{stem}_part_{i}", tok)
+        GUARD[guard_key + "_cleared"] = True
     return content_changed or manifest_changed
 
 
@@ -3885,11 +3953,17 @@ def push_state_sensor(state=None, last_result=None):
             GUARD["room_log_sig"], GUARD["room_log_ts"] = sig, time.time()
     except Exception as ex:  # noqa: BLE001
         print("room log push failed", ex, flush=True)
-    if HOUSE.get("demo_state"):   # a visitor's read-only demo of the kids' screen: the same, minus private details
+    if HOUSE.get("demo_state"):   # a visitor's read-only demo of the kids' screen: the made-up family, never this one
         try:
-            demo = demo_attrs(attrs)
-            publish_chunked_state(HOUSE["demo_state"], demo, tok, "demo_sig",
-                                  {"version": demo.get("version")})
+            demo = demo_fixture()
+            if demo:
+                if time.time() - GUARD.get("demo_sig_at", 0) > DEMO_REPOST_S:
+                    # the fixture never changes, so nothing else would put it back after Home Assistant restarts
+                    GUARD.pop("demo_sig", None)
+                    GUARD.pop("demo_sig_manifest", None)
+                    GUARD["demo_sig_at"] = time.time()
+                publish_chunked_state(HOUSE["demo_state"], demo, tok, "demo_sig",
+                                      {"version": demo.get("version")}, clear_stale=True)
         except Exception as ex:  # noqa: BLE001
             print("demo state push failed", ex, flush=True)
     try:

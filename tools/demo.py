@@ -26,7 +26,7 @@ def seed(d: Path):
     cfg["bedtime"] = "off"            # the demo should be usable at any hour
     (d / "chores.json").write_text(json.dumps(cfg, indent=2))
     house = json.loads((REPO / "example-config" / "house.json").read_text())
-    for k in ("home_assistant", "vacuum", "grocy", "dashboard_mirror"):
+    for k in ("home_assistant", "vacuum", "grocy", "dashboard_mirror", "demo_state"):
         house.pop(k, None)            # demo = core only; TVs/Hubs are listed so the pages show them
     (d / "house.json").write_text(json.dumps(house, indent=2))
     now = time.time()

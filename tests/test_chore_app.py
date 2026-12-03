@@ -2718,6 +2718,117 @@ class AdultRoomPresence(Case):
         self.assertNotIn("adult_presence", demo["tv"]["tvs"]["livingroom"])
 
 
+class VisitorDemoIsMadeUp(Case):
+    """house.json demo_state: a visitor sees the made-up family. This house's state is never an input."""
+
+    def publish(self):
+        sent, removed = [], []
+        self.addCleanup(setattr, self.s, "ha_post_state", self.s.ha_post_state)
+        self.addCleanup(setattr, self.s, "ha_remove_state", self.s.ha_remove_state)
+        self.addCleanup(self.s.HOUSE.pop, "demo_state", None)
+        self.s.ha_post_state = lambda entity, value, attrs, tok: sent.append((entity, attrs))
+        self.s.ha_remove_state = lambda entity, tok: removed.append(entity)
+        self.s.HOUSE["demo_state"] = "sensor.chore_demo_state"
+        self.s.HA_URL, old = "http://ha.invalid", self.s.HA_URL
+        self.addCleanup(setattr, self.s, "HA_URL", old)
+        self.s.ha_token = lambda: "t"
+        for key in [k for k in self.s.GUARD if str(k).startswith("demo_sig")]:
+            self.s.GUARD.pop(key)
+        self.s.GUARD["demo_sig_at"] = time.time()
+        self.s.GUARD.pop("state_sig", None)
+        self.app.orig["push_state_sensor"]()      # the harness stubs the real one out
+        return sent, removed
+
+    def fixture(self, attrs):
+        self.addCleanup(self.s.DEMO_FIXTURE.update, {"attrs": None, "started": 0.0, "tries": 0})
+        self.s.DEMO_FIXTURE.update({"attrs": attrs, "started": 0.0, "tries": 0})
+
+    def test_the_demo_sensor_carries_the_fixture_and_nothing_of_this_house(self):
+        # something only this house has: a note a kid wrote on a job
+        self.app.post("/api/report", {"kid": "ava", "chore": "other", "feeling": "fun", "note": "ONLY-IN-THIS-HOUSE"})
+        made_up = {"friendly_name": "Chore demo state", "version": "v", "config": {"kids": [{"id": "pat", "name": "Pat"}]},
+                   "history": [], "demo_now": 1.0}
+        self.fixture(made_up)
+        sent, removed = self.publish()
+        parts = sorted((a["part"], a["payload"]) for e, a in sent if e.startswith("sensor.chore_demo_state_part_"))
+        self.assertEqual(json.loads("".join(p for _, p in parts)), made_up)
+        real = "".join(a.get("payload", "") for e, a in sent if e.startswith("sensor.chore_state_part_"))
+        self.assertIn("ONLY-IN-THIS-HOUSE", real)                      # the grown-ups' own state still has it
+        demo = json.dumps([a for e, a in sent if e.startswith("sensor.chore_demo_state")])
+        self.assertNotIn("ONLY-IN-THIS-HOUSE", demo)
+        self.assertNotIn("ava", demo)
+        # leftovers of an older, longer publication under the demo name are removed on the first publish
+        self.assertEqual(removed[0], "sensor.chore_demo_state_part_%d" % (len(parts) + 1))
+        self.assertEqual(len(removed), self.s.STALE_PARTS_MAX)
+        self.assertTrue(all(e.startswith("sensor.chore_demo_state_part_") for e in removed))
+        # unchanged content is not re-sent on the next push, but it is after a while (Home Assistant may have restarted)
+        sent.clear(); removed.clear()
+        self.app.orig["push_state_sensor"]()
+        self.assertFalse([e for e, _ in sent if e.startswith("sensor.chore_demo_state")])
+        self.s.GUARD["demo_sig_at"] = time.time() - self.s.DEMO_REPOST_S - 1
+        self.app.orig["push_state_sensor"]()
+        self.assertEqual(len([e for e, _ in sent if e.startswith("sensor.chore_demo_state_part_")]), len(parts))
+        self.assertEqual(removed, [])                                  # leftovers are cleared once per start
+
+    def test_nothing_goes_out_under_the_demo_name_until_the_fixture_is_ready(self):
+        self.fixture(None)
+        self.s.DEMO_FIXTURE["started"] = time.time()      # a build is under way
+        sent, removed = self.publish()
+        self.assertFalse([e for e, _ in sent if e.startswith("sensor.chore_demo_state")])
+        self.assertEqual(removed, [])
+
+    def test_the_fixture_is_built_in_the_background_and_a_failed_build_waits_before_trying_again(self):
+        self.fixture(None)
+        calls = []
+
+        def build():
+            calls.append(1)
+            raise RuntimeError("no")
+        self.assertIsNone(self.s.demo_fixture(build))
+        for _ in range(100):
+            if calls:
+                break
+            time.sleep(.01)
+        self.assertIsNone(self.s.demo_fixture(build))
+        self.assertEqual(len(calls), 1)                    # not once per state push
+        self.s.DEMO_FIXTURE["started"] = time.time() - self.s.DEMO_RETRY_S - 1
+        done = {"friendly_name": "Chore demo state"}
+        self.assertIsNone(self.s.demo_fixture(lambda: done))
+        for _ in range(100):
+            if self.s.DEMO_FIXTURE["attrs"]:
+                break
+            time.sleep(.01)
+        self.assertEqual(self.s.demo_fixture(build), done)
+
+    def test_a_demo_process_never_builds_a_demo_of_its_own(self):
+        self.fixture(None)
+        os.environ["CHORE_DEMO"] = "1"
+        self.addCleanup(os.environ.pop, "CHORE_DEMO", None)
+        self.assertIsNone(self.s.demo_fixture(lambda: self.fail("built inside a demo")))
+        self.assertEqual(self.s.DEMO_FIXTURE["tries"], 0)
+
+    def test_the_state_only_export_is_the_made_up_family_whatever_house_it_is_run_from(self):
+        """Run the way the app runs it, but from an environment that points at another family's data folder."""
+        other = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, other, True)
+        cfg = json.loads((REPO / "example-config" / "chores.json").read_text())
+        cfg["kids"] = [dict(cfg["kids"][0], id="quinn", name="Quinn")]
+        (other / "chores.json").write_text(json.dumps(cfg))
+        (other / "house.json").write_text(json.dumps({"home_assistant": {"url": "http://ha.invalid", "token_file": "/nonexistent"}}))
+        out = other / "state.json"
+        env = dict(os.environ, CHORE_DATA=str(other), CHORE_HOUSE=str(other / "house.json"), HA_URL="http://ha.invalid",
+                   CHORE_PHONE_CONFIG=str(other / "phones.json"))
+        env.pop("CHORE_DEMO", None)
+        subprocess.run([sys.executable, str(REPO / "tools" / "export_demo.py"), "--state-file", str(out)], env=env,
+                       cwd=str(REPO), check=True, timeout=120, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        text = out.read_text()
+        state = json.loads(text)
+        self.assertEqual([k["id"] for k in state["config"]["kids"]], ["ava", "max", "zoe"])
+        self.assertNotIn("quinn", text.lower())
+        self.assertNotIn("calendar", state)
+        self.assertGreater(state["demo_now"], time.time() - 300)
+
+
 class FinishTheShow(Case):
     def test_netflix_reports_no_end_so_no_finishing(self):
         t = self.s.TVS["livingroom"]
