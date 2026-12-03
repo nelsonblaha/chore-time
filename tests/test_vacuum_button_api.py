@@ -105,7 +105,7 @@ class VacuumButtonApiTest(unittest.TestCase):
 
     def test_each_accepted_physical_selection_confirms_its_segments_once(self):
         fixture = self.room_planner("upstairs")
-        body = {"floor": "upstairs", "gesture": "double", "rooms": ["Bath", "Hall"], "request_id": "button"}
+        body = {"floor": "upstairs", "gesture": "single", "rooms": ["Bath", "Hall"], "request_id": "button"}
         for _ in range(2):
             code, result = self.post(body, self.token)
             self.assertEqual((code, result["action"]), (200, "queued_when_vacant"))
@@ -117,7 +117,7 @@ class VacuumButtonApiTest(unittest.TestCase):
         self.app.s.append({"type": "reopen", "chore": "kitchen", "by": "jordan"})
         fixture.now[0] += 1
         events = self.app.s.read_events()
-        code, result = self.post(dict(body, request_id="second-press"), self.token)
+        code, result = self.post(dict(body, gesture="double", request_id="second-press"), self.token)
         self.assertEqual((code, result["action"]), (200, "clean_now_queued"))
         promoted = self.app.s.read_events()
         self.assertEqual(len(promoted), len(events) + 1)
@@ -152,15 +152,22 @@ class VacuumButtonApiTest(unittest.TestCase):
                 body = {"floor": "downstairs", "gesture": gesture, "rooms": ["Hall"],
                         "button_source": "wall", "request_id": gesture}
                 with patch.object(fixture.p, "long_selection", return_value=(["Hall"], False, [])):
-                    for suffix, action in (("", "queued_when_vacant"), ("-again", "clean_now_queued")):
+                    # single marks and marks again; long marks then cleans now; double cleans now at once
+                    presses = {"single": (("", "queued_when_vacant"), ("-again", "queued_when_vacant"),
+                                          ("-now", "clean_now_queued")),
+                               "double": (("", "clean_now_queued"),),
+                               "long": (("", "queued_when_vacant"), ("-again", "clean_now_queued"))}[gesture]
+                    for suffix, action in presses:
                         press = dict(body, request_id=gesture + suffix)
+                        if suffix == "-now":
+                            press["gesture"] = "double"
                         code, result = self.post(press, self.token)
                         self.assertEqual((code, result["action"], result["rooms"]), (200, action, ["Hall"]))
                         receipt = fixture.p.D["manual_seen"][press["request_id"]]
                         events = [row for row in self.app.s.read_events() if row["request_id"] == press["request_id"]]
                         self.assertEqual([(row["spaces"], row["button_source"], row["ts"]) for row in events],
                                          [(["hall", "other"], "wall", receipt["ts"])])
-                        self.assertEqual(set(fixture.p.room_requests()), {"Hall"})
+                        self.assertEqual(set(fixture.p.room_requests()), set() if gesture == "double" else {"Hall"})
                 self.assertEqual([item["rooms"] for item in fixture.p.D["manual_queue"]], [["Hall"]])
 
     def test_source_survives_failed_ledger_append_and_cannot_be_added_on_retry(self):

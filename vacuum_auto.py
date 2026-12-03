@@ -1106,7 +1106,7 @@ class Pilot:
         return set().union(*footprints)
 
     def button_request(self, body):
-        """Apply the physical Clean button's idle→vacancy→now progression, idempotently."""
+        """Apply a physical Clean button press (mark for vacancy, clean now, or cancel), idempotently."""
         gesture = str(body.get("gesture") or "")
         request_id = str(body.get("request_id") or "").strip()[:160]
         supplied = body.get("rooms")
@@ -1183,17 +1183,24 @@ class Pilot:
                 why += ": " + "; ".join(skipped)
             return {"ok": False, "rooms": [], "why": why}
 
+        # What each press means on an idle robot:
+        #   single  marks its rooms for the next vacancy and never starts a clean, however often it is pressed.
+        #           Someone who cannot see that a room was marked hours ago must not start the robot by marking
+        #           it again.
+        #   double  is the deliberate "clean now": straight into the immediate queue, marked or not.
+        #   long    marks its selection first; a later long press on a selection that is entirely marked cleans now.
         requested = self.room_requests()
-        if not all(room in requested for room in rooms):
-            if not self._write_room_requests(rooms, True, now):
+        marked = all(room in requested for room in rooms)
+        if gesture == "single" or (gesture == "long" and not marked):
+            if not marked and not self._write_room_requests(rooms, True, now):
                 return {"ok": False, "action": "rejected", "rooms": [],
                         "why": "this floor has no Clean when vacant request store"}
             result = {"ok": True, "action": "queued_when_vacant", "rooms": rooms,
-                      "why": "queued for the next vacancy" +
+                      "why": ("already queued for the next vacancy" if marked else "queued for the next vacancy") +
                              ("; skipped " + ", ".join(skipped) if skipped else "")}
             self._remember_button_result(request_id, result, now, physical_clean=body)
             self.log("physical_clean_when_vacant", request_id=request_id, gesture=gesture, rooms=rooms,
-                     skipped=skipped)
+                     skipped=skipped, already=marked)
             self.save()
             return result
 

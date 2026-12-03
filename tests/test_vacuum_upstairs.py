@@ -12,6 +12,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from unittest.mock import patch
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -794,10 +795,13 @@ class Upstairs(unittest.TestCase):
     def button(self, gesture="single", rooms=None, request_id="press-1"):
         return self.p.button_request({"gesture": gesture, "rooms": rooms or [], "request_id": request_id})
 
-    def clean_now(self, gesture="single", rooms=None, request_id="press-1"):
-        """Two distinct physical events: first marks vacancy, second promotes to immediate work."""
-        first = self.button(gesture, rooms, request_id + "-vacant")
-        self.assertEqual(first["action"], "queued_when_vacant")
+    def clean_now(self, gesture="double", rooms=None, request_id="press-1"):
+        """The deliberate double press cleans now; a long press marks first and its repeat cleans now."""
+        if gesture == "single":
+            gesture = "double"          # a single press only ever marks
+        if gesture == "long":
+            first = self.button(gesture, rooms, request_id + "-vacant")
+            self.assertEqual(first["action"], "queued_when_vacant")
         return self.button(gesture, rooms, request_id)
 
     def finish_manual_clean(self):
@@ -812,12 +816,16 @@ class Upstairs(unittest.TestCase):
         self.tick(10)
         self.tick(61)                                                # one minute docked confirms completion
 
-    def test_physical_button_first_marks_vacancy_retry_is_idempotent_and_second_event_promotes(self):
+    def test_a_single_press_only_marks_however_often_and_a_double_press_cleans_now(self):
         one = self.button(rooms=["Bath"], request_id="one")
         self.assertEqual(one["action"], "queued_when_vacant")
         self.assertEqual(self.button(rooms=["Bedroom"], request_id="one"), one)
         self.assertEqual(self.p.D["manual_queue"], [])
-        two = self.button(rooms=["Bath"], request_id="two")
+        again = self.button(rooms=["Bath"], request_id="one-again")   # a new press on a room already marked
+        self.assertEqual((again["action"], again["why"]), ("queued_when_vacant", "already queued for the next vacancy"))
+        self.assertEqual(self.p.D["manual_queue"], [])
+        self.assertEqual(set(self.p.room_requests()), {"Bath"})
+        two = self.button("double", ["Bath"], "two")
         self.assertEqual(two["action"], "clean_now_queued")
         self.assertEqual([x["id"] for x in self.p.D["manual_queue"]], ["two"])
         self.p.save()
@@ -955,13 +963,20 @@ class Upstairs(unittest.TestCase):
         launch = next(data for service, data in calls if service == "script.vacuum_clean_rooms")
         self.assertEqual(launch["rooms"], ["Hall"])
 
-    def test_button_merges_vacancy_rooms_then_promotes_only_when_all_are_already_flagged(self):
+    def test_long_press_merges_vacancy_rooms_then_promotes_only_when_all_are_already_flagged(self):
         self.button(rooms=["Bath"], request_id="one")
-        result = self.button("double", ["Bath", "Hall"], "two")
-        self.assertEqual(result["action"], "queued_when_vacant")
-        self.assertEqual(set(self.p.room_requests()), {"Bath", "Hall"})
-        promoted = self.button("double", ["Bath", "Hall"], "three")
+        with patch.object(self.p, "long_selection", return_value=(["Bath", "Hall"], False, [])):
+            result = self.button("long", ["Bath", "Hall"], "two")
+            self.assertEqual(result["action"], "queued_when_vacant")
+            self.assertEqual(set(self.p.room_requests()), {"Bath", "Hall"})
+            promoted = self.button("long", ["Bath", "Hall"], "three")
         self.assertEqual(promoted["action"], "clean_now_queued")
+        self.assertEqual([x["rooms"] for x in self.p.D["manual_queue"]], [["Bath", "Hall"]])
+
+    def test_double_press_cleans_now_without_a_vacancy_mark(self):
+        result = self.button("double", ["Bath", "Hall"], "now")
+        self.assertEqual(result["action"], "clean_now_queued")
+        self.assertEqual(self.p.room_requests(), {})          # it is not also left waiting for a vacancy
         self.assertEqual([x["rooms"] for x in self.p.D["manual_queue"]], [["Bath", "Hall"]])
 
     def test_two_simultaneous_distinct_events_are_atomic_and_retry_replays_first_result(self):
@@ -972,8 +987,11 @@ class Upstairs(unittest.TestCase):
                 return request_id, self.button(rooms=["Bath"], request_id=request_id)
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = dict(pool.map(press, ("race-a", "race-b")))
-        self.assertEqual({r["action"] for r in results.values()}, {"queued_when_vacant", "clean_now_queued"})
-        first_id = next(k for k, r in results.items() if r["action"] == "queued_when_vacant")
+        self.assertEqual([r["action"] for r in results.values()], ["queued_when_vacant"] * 2)   # neither starts a clean
+        self.assertEqual({r["why"] for r in results.values()},
+                         {"queued for the next vacancy", "already queued for the next vacancy"})
+        self.assertEqual(self.p.D["manual_queue"], [])
+        first_id = next(k for k, r in results.items() if r["why"] == "queued for the next vacancy")
         calls_before = list(self.calls)
         with self.p.lock:
             self.assertEqual(self.button(rooms=["Bedroom"], request_id=first_id), results[first_id])

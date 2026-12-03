@@ -2629,14 +2629,33 @@ class Vacuum(unittest.TestCase):
         self.S("binary_sensor.kitchen_motion", "off", 1300)
         self.assertIn("script.vacuum_clean_rooms", self.tick())
 
-    def test_downstairs_physical_clean_marks_vacancy_then_promotes_on_a_new_event(self):
+    def test_downstairs_single_press_only_marks_vacancy_and_a_double_press_cleans_now(self):
         first = self.p.button_request({"gesture": "single", "rooms": ["Kitchen"], "request_id": "down-1"})
         self.assertEqual(first["action"], "queued_when_vacant")
         self.assertEqual(self.p.button_request(
             {"gesture": "single", "rooms": ["Living Room"], "request_id": "down-1"}), first)
         second = self.p.button_request({"gesture": "single", "rooms": ["Kitchen"], "request_id": "down-2"})
-        self.assertEqual(second["action"], "clean_now_queued")
+        self.assertEqual((second["action"], second["why"]),
+                         ("queued_when_vacant", "already queued for the next vacancy"))
+        self.assertEqual(self.p.D["manual_queue"], [])
+        third = self.p.button_request({"gesture": "double", "rooms": ["Kitchen"], "request_id": "down-3"})
+        self.assertEqual(third["action"], "clean_now_queued")
         self.assertEqual(self.p.D["manual_queue"][0]["rooms"], ["Kitchen"])
+
+    def test_a_room_marked_hours_ago_is_not_started_by_marking_it_again_on_an_occupied_floor(self):
+        # The live case: a room marked in the early afternoon, the same button pressed once in the evening
+        # with people downstairs. It stays marked, answers plainly, and no clean is queued or launched.
+        marked_at = int(self.now[0] - 7 * 3600)
+        self.S(self.va.REQUESTS, '{"Living Room": %d}' % marked_at)
+        self.assertEqual(self.p.room_requests(), {"Living Room": marked_at})
+        self.S("binary_sensor.kitchen_motion", "on", 5)        # someone is on this floor
+        press = self.p.button_request({"gesture": "single", "rooms": ["Living Room"], "request_id": "evening-press"})
+        self.assertEqual((press["ok"], press["action"], press["rooms"], press["why"]),
+                         (True, "queued_when_vacant", ["Living Room"], "already queued for the next vacancy"))
+        self.assertEqual(self.p.D["manual_queue"], [])
+        self.assertEqual(self.p.room_requests(), {"Living Room": marked_at})
+        self.assertNotIn("script.vacuum_clean_rooms", self.tick())
+        self.assertIsNone(self.p.D.get("manual_active"))
 
     def test_downstairs_map_buttons_set_each_kind_independently_and_deselect(self):
         vacant = self.p.button_request({"gesture": "map_vacant_on", "rooms": ["Kitchen"],

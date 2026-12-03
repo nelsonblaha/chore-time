@@ -171,7 +171,18 @@ Home Assistant can append a physical button selection to a robot's durable, per-
 vacuum floor, `gesture` is `single`, `double` or `long`, `rooms` contains exact segment names, and
 `request_id` makes retries idempotent. Send the contents of `vacuum-button.token` in the
 `X-Vacuum-Button` header; requests fail closed when the local token file is missing. The response is
-`{ok, rooms, why}` and always lists the exact accepted segments, including for whole-floor mode. The queue never preempts a
+`{ok, action, rooms, why}` and always lists the exact accepted segments, including for whole-floor mode.
+
+What a press means while the robot is idle:
+
+| gesture | effect |
+|---|---|
+| `single` | marks its rooms "clean when vacant" (`queued_when_vacant`). It never starts a clean: pressed again on a room that is already marked, the room stays marked and the reply says `already queued for the next vacancy` |
+| `double` | the deliberate "clean now": its rooms go straight into the immediate queue (`clean_now_queued`), marked or not |
+| `long` | marks its selection for the next vacancy; a later long press on a selection that is entirely marked cleans it now |
+
+Any of the three while that robot has committed or preparing work cancels the work and sends the robot home
+(`cancelled_and_docking`). Each accepted press also confirms its rooms vacuum-ready. The queue never preempts a
 clean already in progress, a paused/returning robot, or a recharge or mop-wash dock break; it waits for
 confirmed completion before starting the next item and survives an app restart. Rooms already active
 or queued are deduplicated while still appearing in the response. When any accessible room is marked
