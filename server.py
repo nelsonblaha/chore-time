@@ -7878,14 +7878,23 @@ def rest_tv(tid, t, tok, why):
     shows that Home Assistant dashboard while the faults entity is on; otherwise, and with a bare {}, the TV is
     switched off. `view` must be the path of a view that dashboard really has: the cast service takes whatever it is
     given and the TV then shows an error page, which nothing here can see. So without a view nothing is cast and the
-    TV goes off instead. A switch-off that does not take leaves our page polling, so the next pass tries again."""
+    TV goes off instead. A switch-off that does not take leaves our page polling, so the next pass tries again.
+    Where something else in Home Assistant owns what that TV shows, name its event instead of a cast:
+    {"faults": "binary_sensor.x", "event": "its_event", "event_data": {...}} fires that event while the faults
+    entity is on and leaves the TV to the listener. The cast service answers yes even when the receiver ignores
+    it; a listener that owns the TV can check what is really on screen."""
     rest = t.get("rest")
     if rest is None:
         ilog({"src": "tv", "tv": tid, "action": "rest_stop", "why": why})
         subprocess.run([CATT, "-d", t["ip"], "stop"], timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return "stop"
-    wanted = bool(rest.get("faults") and rest.get("cast") and rest.get("dashboard")
-                  and ha_get(rest["faults"], tok).get("state") == "on")
+    faulty = bool(rest.get("faults") and ha_get(rest["faults"], tok).get("state") == "on")
+    if faulty and rest.get("event"):
+        sent = ha_fire_event(rest["event"], dict(rest.get("event_data") or {}), tok)
+        ilog({"src": "tv", "tv": tid, "action": "rest_event", "why": why, "event": rest["event"], "sent": bool(sent)})
+        if sent:
+            return "event"
+    wanted = bool(faulty and rest.get("cast") and rest.get("dashboard"))
     if wanted and rest.get("view") \
             and ha_call("cast.show_lovelace_view", {"entity_id": rest["cast"], "dashboard_path": rest["dashboard"],
                                                     "view_path": rest["view"]}, tok):

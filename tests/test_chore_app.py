@@ -2537,6 +2537,21 @@ class LeftOverChoreScreen(Case):
         self.t["rest"] = {}
         self.assertEqual(self.rests()[0], "off")
 
+    def test_a_tv_somebody_else_owns_is_handed_back_with_their_event(self):
+        self.t["rest"] = {"faults": "binary_sensor.den_faults", "event": "den_ambient",
+                          "event_data": {"dashboard": "den-faults"}}
+        self.app.set("binary_sensor.den_faults", "on")
+        fired = []
+        with patch.object(self.s, "ha_fire_event", side_effect=lambda ev, data, tok=None: fired.append((ev, data)) or True):
+            self.assertEqual(self.rests(), ("event", [], []))            # no cast call, no switch-off, no stop
+        self.assertEqual(fired, [("den_ambient", {"dashboard": "den-faults"})])
+        with patch.object(self.s, "ha_fire_event", return_value=False):   # the event did not go: never the home screen
+            self.assertEqual(self.rests(), ("off", [("media_player.turn_off", {"entity_id": "media_player.den_tv"})], []))
+        self.app.set("binary_sensor.den_faults", "off")
+        with patch.object(self.s, "ha_fire_event") as fire:
+            self.assertEqual(self.rests(), ("off", [("media_player.turn_off", {"entity_id": "media_player.den_tv"})], []))
+        fire.assert_not_called()
+
     def test_our_page_is_the_lock_even_after_a_restart_forgot_the_cast(self):
         self.polling()
         self.assertEqual(self.s.tv_status(self.t, "x")[0], "lock")
