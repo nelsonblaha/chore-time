@@ -68,6 +68,7 @@ MOVING_STATES = ("cleaning", "returning")
 STILL_MAP = 150     # map units (mm): the robot's own position within this of where it was has not moved
 UNCONFIRMED_CONF = 0.6   # the most the robot's own word is worth where nothing independent has confirmed the room
 DISPUTED_CONF = 0.3      # ... and where a person has contradicted that interpretation next door
+ROOM_SETTLE_S = 20  # the robot's own room report teaches the outline only after reading the same this long
 STALLED_S = 180     # "cleaning" with a position that has not moved this long: stuck, or its position has frozen
 STAMPS = ("observed_at", "expires_at", "published_at", "held_since", "evidence", "still_s")
 # --- fusion: every live source is evidence; each source's trust is learned from moments the answer is known
@@ -220,6 +221,45 @@ def shape_distance(points, x, y):
     return 0.0 if inside else nearest
 
 
+def stray_cells(cells):
+    """Learned cells that are probably mislabelled: three votes or fewer, sitting where the cells around them (two
+    cells out) clearly belong to another room. A cell that is merely alone is kept: a robot's path is thin. -> [key]"""
+    top = {key: max(votes, key=votes.get) for key, votes in cells.items() if votes}
+    out = []
+    for key, room in top.items():
+        if sum(cells[key].values()) > 3:
+            continue
+        cx, cy = (int(v) for v in key.split(","))
+        around = Counter(top[k] for dx in range(-2, 3) for dy in range(-2, 3) if (dx or dy)
+                         for k in (f"{cx + dx},{cy + dy}",) if k in top)
+        if not around:
+            continue
+        other, n = max(((r, c) for r, c in around.items() if r != room), key=lambda rc: rc[1], default=(None, 0))
+        if n >= 3 and around.get(room, 0) * 2 < n:
+            out.append(key)
+    return out
+
+
+def picture(cells, letters=None):
+    """The learned rooms as text, one character a cell (lower case: under 60% of the votes), and the letter key."""
+    rooms = sorted({room for votes in cells.values() for room in votes})
+    letters = letters or {room: chr(65 + i) for i, room in enumerate(rooms)}
+    grid = {}
+    for key, votes in cells.items():
+        if not votes:
+            continue
+        room = max(votes, key=votes.get)
+        ch = letters.get(room, "?")
+        x, y = (int(v) for v in key.split(","))
+        grid[(x, y)] = ch if votes[room] / sum(votes.values()) >= 0.6 else ch.lower()
+    if not grid:
+        return "", letters
+    xs, ys = [p[0] for p in grid], [p[1] for p in grid]
+    lines = ["%4d %s" % (y, "".join(grid.get((x, y), " ") for x in range(min(xs), max(xs) + 1)).rstrip())
+             for y in range(min(ys), max(ys) + 1)]
+    return "\n".join(["     x from cell %d (one cell = %d map units)" % (min(xs), CELL)] + lines), letters
+
+
 def robot_position(g, token, vac, timeout=25):
     """Live x/y from the robot, or None. (HA REST: call the service and return its response.)"""
     req = urllib.request.Request(
@@ -257,6 +297,8 @@ class Locator:
         self.plan = {}          # vacuum -> newest direct drawing-coordinate fix
         self.plan_why = {}      # vacuum -> why no drawing position was published this tick
         self.still = {}         # vacuum -> ((x, y), since): where its own position last moved from
+        self.suspect = {}       # vacuum -> the still-since stamp of a position that stood still while "cleaning"
+        self.room_since = {}    # vacuum -> (the robot's own room report, since when it has read that)
         self.act = {}           # vacuum -> what the robot is doing this tick (state, suction, mop...): context for every sensor
         self.anchor = {}        # vacuum -> (fitted at, room-anchored model or None)
         self.learned = {}       # vacuum -> when the fused estimate last taught the outlines
@@ -877,7 +919,9 @@ class Locator:
             if now - w["at"] < MOTION_CONFIRM_S:
                 keep.append(w)
             elif self.g["ha_get"](w["when"], self.tok).get("state") == "running":
-                self.learn(w["vacuum"], *w["xy"], w["room"], proof=True)
+                # one vote, and not proof: a motion sensor sees past its own doorway, and what it makes of a robot
+                # has not been established
+                self.learn(w["vacuum"], *w["xy"], w["room"])
                 changed = True
         self.mwait = keep
         return changed
@@ -893,8 +937,15 @@ class Locator:
             st, since = vs.get("state"), epoch(vs)
             self.act[vac] = self.activity(vac, rc, vs)
             room_now = self.g["ha_get"](rc["room_sensor"], self.tok).get("state")
+            if (self.room_since.get(vac) or (None, 0))[0] != room_now:
+                self.room_since[vac] = (room_now, now)
+            # The robot's room report and its position arrive separately and the room lags at a doorway, and at an
+            # error it can flip: its room teaches the outline only once it has read the same for a while, while the
+            # robot is really cleaning and its position is moving.
+            settled = now - self.room_since[vac][1] >= ROOM_SETTLE_S and now - since >= ROOM_SETTLE_S \
+                and vac not in self.suspect
             if st == "cleaning" and room_now not in (None, "", "unknown", "unavailable") \
-                    and now - self.last.get(vac, 0) >= LEARN_S:
+                    and settled and now - self.last.get(vac, 0) >= LEARN_S:
                 self.last[vac] = now
                 xy = self.position(vac)
                 if xy:
@@ -910,7 +961,7 @@ class Locator:
                     loc.pop("held_since", None)
                 xy = self.xy.get(vac)
                 if conf >= LEARN_CONF and xy and now - xy[1] <= LOCATE_S and src != "position" \
-                        and now - self.learned.get(vac, 0) >= LEARN_S:
+                        and (src != "map" or settled) and now - self.learned.get(vac, 0) >= LEARN_S:
                     self.learned[vac] = now
                     self.learn(vac, *xy[0], room, proof=src != "map")
                     changed = True
@@ -930,12 +981,28 @@ class Locator:
             # position are no longer a live reading, and the published sensor says so
             if st in DOCK_STATES or not self.xy.get(vac):
                 self.still.pop(vac, None)
+                self.suspect.pop(vac, None)
             else:
                 here, mark = self.xy[vac][0], self.still.get(vac)
                 if not mark or math.hypot(here[0] - mark[0][0], here[1] - mark[0][1]) > STILL_MAP:
                     self.still[vac] = (here, self.xy[vac][1])
                 loc["still_s"] = int(now - self.still[vac][1])
                 loc["stalled"] = bool(st == "cleaning" and loc["still_s"] >= STALLED_S)
+                # Once it has "cleaned" without moving, the reading stays suspect until the position moves again,
+                # through any error or pause that follows: the robot may have driven on unseen and stopped elsewhere.
+                if loc["stalled"]:
+                    self.suspect[vac] = self.still[vac][1]
+                elif self.suspect.get(vac) != self.still[vac][1]:
+                    self.suspect.pop(vac, None)
+                if vac in self.suspect:
+                    loc["position_suspect"] = True
+                    if loc.get("confidence") is not None:
+                        loc["confidence"] = min(loc["confidence"], DISPUTED_CONF)
+                    if loc["room"] != "unknown" and not loc.get("why"):
+                        loc["why"] = "its own position has not moved for %d min, %s: stuck there, or the position " \
+                                     "stopped updating and it is somewhere else" % (
+                                         loc["still_s"] // 60, "while cleaning" if st == "cleaning" else
+                                         "since before it stopped")
             final_room = loc["room"]
             loc["explains"] = self.explains(vac, final_room, now) if final_room != "unknown" else {}
             plan = self.plan_position(vac, final_room, now) if final_room != "unknown" else None
@@ -970,6 +1037,7 @@ class Locator:
                  "plan_source": loc.get("plan_source"), "plan_at": int(loc["plan_at"]) if loc.get("plan_at") else None,
                  "plan_model": loc.get("plan_model"), "plan_why": loc.get("plan_why"),
                  "still_s": loc.get("still_s"), "stalled": loc.get("stalled"),
+                 "position_suspect": loc.get("position_suspect"),
                  "independent_confirmations": loc.get("independent_confirmations"), "disputed": loc.get("disputed"),
                  "corrections": ((self.M.get("_score") or {}).get(vac) or {}).get("corrections", 0),
                  "correction_misses": ((self.M.get("_score") or {}).get(vac) or {}).get("misses", 0),

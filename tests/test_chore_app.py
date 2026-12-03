@@ -3596,6 +3596,47 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.L.M["_disputed"] = {self.V: {self.L.cell(10000, 10000): {"said": "Den", "believed": "Kitchen", "at": 1}}}
         self.assertEqual(self.tick(1040)["confidence"], 0.3)
 
+    def test_a_position_that_stood_still_while_cleaning_stays_suspect_through_the_error_that_follows(self):
+        self.ha[self.R] = lambda: {"state": "Kitchen"}
+        self.pos = (10000, 10000)
+        self.vac = {"state": "cleaning", "last_changed": self.iso(900)}
+        self.L.learn(self.V, 10000, 10000, "Kitchen", proof=True)
+        for at in range(1000, 1200, 20):
+            s = self.tick(at)
+        self.assertEqual((s["state"], s["stalled"], s["position_suspect"], s["confidence"]), ("Kitchen", True, True, 0.3))
+        self.assertIn("has not moved for 3 min, while cleaning", s["why"])
+        self.vac = {"state": "error", "last_changed": self.iso(1205)}      # then the robot reports its fault
+        s = self.tick(1210)
+        self.assertEqual((s["stalled"], s["position_suspect"]), (False, True))
+        self.assertIn("since before it stopped", s["why"])
+        self.pos = (10900, 10000)
+        self.vac = {"state": "returning", "last_changed": self.iso(1215)}  # it moves again: a live reading once more
+        self.assertIsNone(self.tick(1240)["position_suspect"])
+
+    def test_the_robots_room_teaches_only_once_it_has_settled(self):
+        said = {"state": "Kitchen"}
+        self.ha[self.R] = lambda: said
+        self.vac = {"state": "cleaning", "last_changed": self.iso(900)}
+        self.pos = (30000, 30000)
+        self.tick(1000)
+        said["state"] = "Den"                                    # it has just crossed a doorway, or the report flipped
+        self.pos = (30500, 30000)
+        self.tick(1035)
+        self.assertNotIn(self.L.cell(30500, 30000), self.L.M[self.V])
+        self.pos = (31000, 30000)
+        self.tick(1070)
+        self.assertEqual(list(self.L.M[self.V][self.L.cell(31000, 30000)]), ["Den"])
+
+    def test_stray_cells_and_the_picture(self):
+        cells = {"%d,%d" % (x, y): {"Kitchen": 2} for x in range(5) for y in range(4)}
+        cells["2,1"] = {"Kitchen": 5, "Den": 4}
+        cells["9,9"] = {"Den": 1}                               # alone, far from any Den
+        cells["2,2"] = {"Den": 1}                               # a Den vote in the middle of the Kitchen
+        self.assertEqual(self.loc.stray_cells(cells), ["2,2"])  # the lone far cell is kept: a robot's path is thin
+        text, letters = self.loc.picture(cells)
+        self.assertEqual(letters, {"Den": "A", "Kitchen": "B"})
+        self.assertIn("   1 BBbBB", text)
+
     def test_one_radar_never_creates_a_global_plan_transform(self):
         self.L.xy[self.V] = ((4, 6), self.now)
         self.L.M["_plan_samples"] = {self.V: [
