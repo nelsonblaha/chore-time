@@ -595,6 +595,10 @@ function render(){
       (AG?'<div class="'+(agWarn?'tag warn':'mute')+'" style="margin-top:6px;display:inline-block">'+(agWarn?'⚠️ This was a team job: ':'🤝 Last agreed: ')+
         AG.team.map(function(m){return esc(kidOf(m).name)+(AG.split&&AG.split[m]!=null?' '+AG.split[m]+'⭐':'')}).join(' · ')+(agWarn?' (rows added; set 0 to leave someone out)':'')+'</div>':'')+
       (EACH&&team?'<div class="mute">💌 Pays each kid, not split</div>':'')+
+      (function(){var c0=choreOf(r.chore),af=((S.adult_first||{})[r.chore]||{}).kids||{};if(!c0.adult_first||!c0.certify_bonus)return '';
+        var need=(team||[r.kid]).filter(function(m){return !(af[m]||{}).trained});if(!need.length)return '';
+        return '<div class="card" style="margin-top:8px;background:#fff8e1"><b>🎓 Still needs a grown-up each time</b><div class="mute">Certify when they can do this job on their own. It pays '+c0.certify_bonus+' ⭐ extra, once.</div><div class="row" style="margin-top:6px;flex-wrap:wrap">'+
+          need.map(function(m){return '<button data-skillcert="'+esc(r.chore)+'" data-skillkid="'+esc(m)+'">🎓 Certify '+esc(kidOf(m).name)+' (+'+c0.certify_bonus+' ⭐)</button>'}).join("")+'</div></div>'})()+
       (team?(function(){var sel=TSEL[r.id]=TSEL[r.id]||(function(){var o={},tot=fixed?(r.points||0):(r.ask||0);
           team.forEach(function(m,i){o[m]=EACH?(r.split&&r.split[m]!=null?+r.split[m]:tot):r.split&&r.split[m]!=null?+r.split[m]:AG&&AG.split&&AG.split[m]!=null?+AG.split[m]:Math.floor(tot/team.length)+(i<tot%team.length?1:0)});return o})();
         return team.map(function(m){return '<div class="chips tsel" data-m="'+m+'"><span style="min-width:90px;display:inline-block">'+E(kidOf(m).icon)+' '+esc(kidOf(m).name)+'</span>'+
@@ -619,6 +623,8 @@ function render(){
   document.querySelectorAll("[data-doc-pages]").forEach(function(b){b.onclick=function(e){e.stopPropagation();var pages=[];try{pages=JSON.parse(b.dataset.docPages)}catch(x){}openDocumentPreview(pages,b.dataset.docTitle)}});
   document.querySelectorAll("[data-cert]").forEach(function(b){b.onclick=function(){var ok=b.dataset.ok==="1";
     post("/api/certify",{chore:b.dataset.cert,ok:ok},ok?"Stars given":"Marked as not done")}});
+  document.querySelectorAll('#pending [data-skillcert]').forEach(function(b){b.onclick=function(e){e.stopPropagation();if(!b.dataset.sure){b.dataset.sure=1;b.textContent="Tap again to certify "+kidOf(b.dataset.skillkid).name;return}
+    post("/api/skill_certify",{chore:b.dataset.skillcert,kid:b.dataset.skillkid},"Certified "+kidOf(b.dataset.skillkid).name+" 🎓")}});
   document.querySelectorAll("[data-hub-attest]").forEach(function(b){b.onclick=function(){post("/api/hub_placement_attest",{nonce:b.dataset.hubAttest},"Both Nest Hubs verified in place")}});
   document.querySelectorAll("[data-fix]").forEach(function(b){b.onclick=function(){FIXJOB=b.dataset.fix;openPM("fixjob")}});
   document.querySelectorAll("[data-prank]").forEach(function(b){b.onclick=function(){var r=S.history.find(function(h){return h.id===b.dataset.prank});if(!r)return;

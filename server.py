@@ -1450,6 +1450,11 @@ def chore_fields(ch, c):
             out["est_minutes"] = max(1, min(600, int(ch.get("est_minutes")))) if ch.get("est_minutes") not in (None, "") else 0
         except (TypeError, ValueError):
             pass
+    if "certify_bonus" in ch:   # a grown-up helps every time until they certify the kid, who then earns this once
+        try:
+            out["certify_bonus"] = max(0, min(50, int(ch.get("certify_bonus") or 0)))
+        except (TypeError, ValueError):
+            pass
     return out
 
 
@@ -1471,7 +1476,7 @@ def grocy_period(x, more):
     return {"period_type": "dynamic-regular", "period_days": max(1, days)} if float(x.get("cooldown_h") or 0) > 0 else {"period_type": "manually"}
 
 
-GROCY_EXTRA_KEYS = ("once", "each_daily", "each_kid", "on_demand", "daylight", "dry", "adult_first", "household", "from", "until", "after", "before", "est_minutes")
+GROCY_EXTRA_KEYS = ("once", "each_daily", "each_kid", "on_demand", "daylight", "dry", "adult_first", "household", "from", "until", "after", "before", "est_minutes", "certify_bonus")
 
 
 def grocy_chore_userfields(gid, x, more, new=False):
@@ -1763,12 +1768,24 @@ def adult_first_state(c, evs, reports, now=None):
         if not ch.get("adult_first"):
             continue
         cid = ch["id"]
-        trained = {m for r in (reports or {}).values() if r.get("chore") == cid and r.get("status") == "inspected"
-                   and not r.get("partial") for m in (r.get("team") or [r.get("kid")])}
         snoozed_until = adult_busy_until(evs, now)
-        approved = {e.get("kid") for e in evs if e.get("type") == "assist_ok" and e.get("chore") == cid
-                    }
+        if ch.get("certify_bonus"):
+            # Supervised every time until a grown-up certifies the kid: one passed job is not enough, and each
+            # turn-in uses up the help that was accepted for it.
+            trained = {e.get("kid") for e in evs if e.get("type") == "skill_certify" and e.get("chore") == cid}
+            last_report = {}
+            for r in (reports or {}).values():
+                if r.get("chore") == cid:
+                    for m in (r.get("team") or [r.get("kid")]):
+                        last_report[m] = max(last_report.get(m, 0), r.get("ts") or 0)
+            approved = {e.get("kid") for e in evs if e.get("type") == "assist_ok" and e.get("chore") == cid
+                        and (e.get("ts") or 0) > last_report.get(e.get("kid"), 0)}
+        else:
+            trained = {m for r in (reports or {}).values() if r.get("chore") == cid and r.get("status") == "inspected"
+                       and not r.get("partial") for m in (r.get("team") or [r.get("kid")])}
+            approved = {e.get("kid") for e in evs if e.get("type") == "assist_ok" and e.get("chore") == cid}
         out[cid] = {"snoozed_until": snoozed_until if snoozed_until > now else 0,
+                    **({"certify_bonus": int(ch["certify_bonus"])} if ch.get("certify_bonus") else {}),
                     "kids": {k["id"]: {"trained": k["id"] in trained, "approved": k["id"] in approved}
                              for k in c.get("kids") or []}}
     return out
@@ -5748,7 +5765,9 @@ class H(BaseHTTPRequestHandler):
                 if ast_.get("snoozed_until", 0) > time.time():
                     return self.send(409, {"error": "Every grown-up is busy. This will come back when one is available."})
                 if not ak_.get("approved"):
-                    return self.send(409, {"error": "A grown-up needs to accept and help the first time."})
+                    return self.send(409, {"error": "A grown-up needs to accept and help until you are certified."
+                                           if ast_.get("certify_bonus") else
+                                           "A grown-up needs to accept and help the first time."})
         if p in ("/api/start", "/api/report", "/api/spend", "/api/claim", "/api/team", "/api/resume") and st["bedtime"]["on"] \
                 and not (chores.get(b.get("chore") or (st["paused"].get(b.get("kid")) or {}).get("chore")) or {}).get("bedtime_ok"):
             # after bedtime only the configured evening routine; jobs and rewards wait for morning (6 AM)
@@ -6366,6 +6385,20 @@ class H(BaseHTTPRequestHandler):
             ev = append({"type": "adjust", "kid": b["kid"], "points": int(b["points"]),
                          "reason": str(b.get("reason", ""))[:120], "by": b["by"],
                          "icon": str(b.get("icon") or "")[:20]})
+        elif p == "/api/skill_certify":   # a grown-up says this kid can now do a supervised job on their own
+            ch_ = chores.get(b.get("chore")) or {}
+            if b.get("kid") not in kids or b.get("by") not in insp:
+                return self.send(400, {"error": "unknown kid/inspector"})
+            if not ch_.get("adult_first") or not ch_.get("certify_bonus"):
+                return self.send(400, {"error": "this job has no certification"})
+            with TEAM_LOCK:   # a double tap pays the bonus once
+                if any(e.get("type") == "skill_certify" and e.get("chore") == ch_["id"] and e.get("kid") == b["kid"]
+                       for e in read_events()):
+                    return self.send(200, {"ok": True, "already": True, "state": derive()})
+                bonus_ = int(ch_["certify_bonus"])
+                ev = append({"type": "skill_certify", "chore": ch_["id"], "kid": b["kid"], "by": b["by"], "points": bonus_})
+                append({"type": "adjust", "kid": b["kid"], "points": bonus_, "by": b["by"], "icon": "1f393",
+                        "ref": ev["id"], "reason": ("Certified: " + str(ch_.get("name") or ch_["id"]))[:120]})
         elif p == "/api/chore":
             if b.get("by") not in insp:
                 return self.send(400, {"error": "unknown inspector"})

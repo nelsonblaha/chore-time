@@ -4876,6 +4876,54 @@ class GrownUpStartsVR(Case):
         self.assertEqual(a.post("/api/start", {"kid": "max", "chore": "stove"})[0], 409)
         a.close()
 
+    def test_supervised_job_needs_help_every_time_until_a_grown_up_certifies(self):
+        c = base_config()
+        c["chores"].insert(0, {"id": "snack_mix", "name": "Make snack mix", "icon": "1f95c", "points": 5,
+                               "cooldown_h": 0, "adult_first": True, "certify_bonus": 5})
+        a = App(c)
+        self.addCleanup(a.close)
+
+        def supervised_run():
+            self.assertEqual(a.post("/api/start", {"kid": "ava", "chore": "snack_mix"})[0], 409)
+            code, ask = a.post("/api/assist_request", {"kid": "ava", "chore": "snack_mix"})
+            self.assertEqual((code, ask.get("approved")), (200, None), ask)
+            self.assertEqual(a.post("/api/assist_answer", {"nonce": ask["nonce"], "by": "jordan", "ok": True})[0], 200)
+            self.assertEqual(a.post("/api/start", {"kid": "ava", "chore": "snack_mix"})[0], 200)
+            code, report = a.post("/api/report", {"kid": "ava", "chore": "snack_mix", "feeling": "ok"})
+            self.assertEqual(code, 200, report)
+            self.assertEqual(a.post("/api/inspect", {"ref": report["event"]["id"], "by": "jordan", "ok": True,
+                                                      "points": 5})[0], 200)
+        supervised_run()
+        row = a.state()["adult_first"]["snack_mix"]
+        self.assertEqual((row["certify_bonus"], row["kids"]["ava"]), (5, {"trained": False, "approved": False}))
+        supervised_run()   # a passed job alone never certifies: the second one needs a grown-up again
+        self.assertEqual(a.state()["balance"]["ava"], 10)
+        self.assertEqual(a.post("/api/skill_certify", {"chore": "snack_mix", "kid": "ava", "by": "nobody"})[0], 400)
+        self.assertEqual(a.post("/api/skill_certify", {"chore": "kitchen", "kid": "ava", "by": "jordan"})[0], 400)
+        code, reply = a.post("/api/skill_certify", {"chore": "snack_mix", "kid": "ava", "by": "jordan"})
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(reply["state"]["balance"]["ava"], 15)
+        code, reply = a.post("/api/skill_certify", {"chore": "snack_mix", "kid": "ava", "by": "casey"})
+        self.assertEqual((code, reply.get("already"), reply["state"]["balance"]["ava"]), (200, True, 15))
+        self.assertTrue(a.state()["adult_first"]["snack_mix"]["kids"]["ava"]["trained"])
+        self.assertEqual(a.post("/api/start", {"kid": "ava", "chore": "snack_mix"})[0], 200)   # on her own now
+        code, report = a.post("/api/report", {"kid": "ava", "chore": "snack_mix", "feeling": "ok"})
+        self.assertEqual(code, 200, report)
+        self.assertEqual(report["event"]["points"], 5)   # still the ordinary price every time
+        self.assertEqual(a.post("/api/start", {"kid": "max", "chore": "snack_mix"})[0], 409)   # certified per kid
+
+    def test_certify_bonus_is_an_editable_chore_field(self):
+        a = self.app if hasattr(self, "app") else App()
+        code, reply = a.post("/api/chore", {"by": "jordan", "chore": {"id": "snack_mix", "name": "Make snack mix",
+                                                                       "points": 5, "adult_first": True, "certify_bonus": 5}})
+        self.assertEqual(code, 200, reply)
+        chore = next(x for x in reply["state"]["config"]["chores"] if x["id"] == "snack_mix")
+        self.assertEqual((chore["adult_first"], chore["certify_bonus"]), (True, 5))
+        code, reply = a.post("/api/chore", {"by": "jordan", "chore": {"id": "snack_mix", "name": "Make snack mix",
+                                                                       "points": 5, "certify_bonus": 0}})
+        chore = next(x for x in reply["state"]["config"]["chores"] if x["id"] == "snack_mix")
+        self.assertNotIn("certify_bonus", chore)
+
     def test_vr_does_not_buzz_a_grown_up_when_the_purchase_is_blocked_and_timeout_is_honest(self):
         c = base_config()
         next(r for r in c["rewards"] if r["id"] == "vr")["needs_ok"] = True
