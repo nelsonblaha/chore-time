@@ -7855,21 +7855,26 @@ def own_chore_screen(ip, now=None):
 def rest_tv(tid, t, tok, why):
     """Our chore screen is leaving this TV and nobody is watching it. Plain TVs just get the cast stopped.
     house.json tvs.<id>.rest says where a TV with a noisy home screen goes instead:
-    {"faults": "binary_sensor.x", "cast": "media_player.its_cast", "dashboard": "path", "view": "default"}
+    {"faults": "binary_sensor.x", "cast": "media_player.its_cast", "dashboard": "path", "view": "a-view-path"}
     shows that Home Assistant dashboard while the faults entity is on; otherwise, and with a bare {}, the TV is
-    switched off. A switch-off that does not take leaves our page polling, so the next pass tries again."""
+    switched off. `view` must be the path of a view that dashboard really has: the cast service takes whatever it is
+    given and the TV then shows an error page, which nothing here can see. So without a view nothing is cast and the
+    TV goes off instead. A switch-off that does not take leaves our page polling, so the next pass tries again."""
     rest = t.get("rest")
     if rest is None:
         ilog({"src": "tv", "tv": tid, "action": "rest_stop", "why": why})
         subprocess.run([CATT, "-d", t["ip"], "stop"], timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return "stop"
-    if rest.get("faults") and rest.get("cast") and rest.get("dashboard") \
-            and ha_get(rest["faults"], tok).get("state") == "on" \
+    wanted = bool(rest.get("faults") and rest.get("cast") and rest.get("dashboard")
+                  and ha_get(rest["faults"], tok).get("state") == "on")
+    if wanted and rest.get("view") \
             and ha_call("cast.show_lovelace_view", {"entity_id": rest["cast"], "dashboard_path": rest["dashboard"],
-                                                    "view_path": rest.get("view", "default")}, tok):
-        ilog({"src": "tv", "tv": tid, "action": "rest_dashboard", "why": why, "dashboard": rest["dashboard"]})
+                                                    "view_path": rest["view"]}, tok):
+        ilog({"src": "tv", "tv": tid, "action": "rest_dashboard", "why": why, "dashboard": rest["dashboard"],
+              "view": rest["view"]})
         return "dashboard"
-    ilog({"src": "tv", "tv": tid, "action": "rest_off", "why": why})
+    ilog(dict({"src": "tv", "tv": tid, "action": "rest_off", "why": why},
+              **({"note": "rest has no view: nothing cast"} if wanted and not rest.get("view") else {})))
     ha_call("media_player.turn_off", {"entity_id": t["television"]}, tok)
     return "off"
 

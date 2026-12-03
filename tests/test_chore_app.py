@@ -2442,8 +2442,11 @@ class LeftOverChoreScreen(Case):
         self.t["rest"] = {"faults": "binary_sensor.den_faults", "cast": "media_player.den_cast",
                           "dashboard": "den-faults"}
         self.app.set("binary_sensor.den_faults", "on")
+        # no view named: a guessed one would put an error page on the TV, so nothing is cast and it goes off
+        self.assertEqual(self.rests(), ("off", [("media_player.turn_off", {"entity_id": "media_player.den_tv"})], []))
+        self.t["rest"]["view"] = "den-faults-view"
         self.assertEqual(self.rests(), ("dashboard", [("cast.show_lovelace_view", {
-            "entity_id": "media_player.den_cast", "dashboard_path": "den-faults", "view_path": "default"})], []))
+            "entity_id": "media_player.den_cast", "dashboard_path": "den-faults", "view_path": "den-faults-view"})], []))
         self.app.set("binary_sensor.den_faults", "off")
         self.assertEqual(self.rests(), ("off", [("media_player.turn_off", {"entity_id": "media_player.den_tv"})], []))
         self.t["rest"] = {}
