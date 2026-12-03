@@ -3791,16 +3791,16 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.L.floor_empty = lambda *a, **k: True
         self.L.M["_energy"] = {E: {"base": 3.0, "n": 50}}
         # its habit, from earlier runs: quiet with the robot in the Kitchen, raised with the robot in the Den
-        self.L.M["_resp"] = {self.V: {E: {"4,5": [2, 30], "5,5": [0, 10], "20,20": [30, 40]}}}
+        self.L.M["_resp"] = {self.V: {E: {"4,5": [2, 40], "5,5": [30, 40], "20,20": [30, 40]}}}
         self.L.M["_resp_rooms"] = {self.V: {E: {"Kitchen": [2, 40], "Den": [30, 40]}}}
         level = {"state": "3"}
         self.ha[E] = lambda: level
         self.ha[self.R] = lambda: {"state": "Kitchen"}
         self.vac = {"state": "cleaning", "last_changed": self.iso(900)}
-        x = [9000]
+        x = [8000]
 
         def step(at):
-            x[0] = 9100 + (x[0] - 9000 + 300) % 1800             # a live, moving position, always in the Kitchen
+            x[0] = 8100 + (x[0] - 8000 + 300) % 1800             # a live, moving position, always in one block
             self.pos = (x[0], 10000)
             return self.tick(at)
         for at in range(1000, 1200, 10):
@@ -3816,7 +3816,7 @@ class RobotLocatorFreshness(unittest.TestCase):
                          ("Den", "fused", E, True, True))
         self.assertIn("its own position has been in doubt since ", s["why"])
         self.assertIn(", when it said Kitchen: the Den radar has read raised", s["why"])
-        self.assertIn("2 of 40 times before with the robot around there; it reads like that with the robot in Den",
+        self.assertIn("2 of 40 times before with the robot there; it reads like that with the robot in Den",
                       s["why"])
         cells = dict(self.L.M[self.V])
         for at in range(1340, 1400, 10):
@@ -3831,7 +3831,7 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.vac = {"state": "docked", "last_changed": self.iso(1500)}
         s = self.tick(1510)
         self.assertEqual(self.L.M["_resp_rooms"][self.V][E], {"Kitchen": [2, 40], "Den": [30, 40]})   # a doubted run
-        self.assertEqual(self.L.M["_resp"][self.V][E]["4,5"], [2, 30])                               # teaches nothing
+        self.assertEqual(self.L.M["_resp"][self.V][E]["4,5"], [2, 40])                               # teaches nothing
         self.assertIsNone(s["contradicted_by"])
 
     def test_a_sound_run_adds_to_a_levels_habit_and_people_about_silence_it(self):
@@ -3882,7 +3882,12 @@ class RobotLocatorFreshness(unittest.TestCase):
             self.pos = (9100 + 300 * (i % 6), 10000)
             self.tick(at)
         self.assertNotIn(E, self.L.levelrun.get(self.V) or {})
-        self.assertEqual(self.L.habit_near(self.V, E, (4, 5)), (1, 10))
+        here, next_door = self.L.habit_at(self.V, E, (4, 5)), self.L.habit_at(self.V, E, (5, 5))
+        self.assertEqual((here[0] + next_door[0], here[1] + next_door[1]), (1, 10))   # kept block by block
+        self.assertTrue(here[1] and next_door[1])
+        self.assertEqual(self.L.habit_at(self.V, E, (9, 9)), (0, 0))
+        self.assertAlmostEqual(self.loc.chance_at_least_each(2, [0.5, 0.5, 0.5]), 0.5)
+        self.assertAlmostEqual(self.loc.chance_at_least_each(1, [0.1, 0.5]), 0.55)
         self.assertLess(self.loc.chance_at_least(10, 12, 0.16), 1e-5)
         self.assertGreater(self.loc.chance_at_least(12, 12, 0.5), 1e-4)
 

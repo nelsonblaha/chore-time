@@ -429,6 +429,18 @@ def chance_at_least(k, n, p):
     return sum(math.comb(n, i) * p ** i * (1 - p) ** (n - i) for i in range(k, n + 1))
 
 
+def chance_at_least_each(k, chances):
+    """The chance of k or more when each has its own chance."""
+    dist = [1.0]
+    for p in chances:
+        nxt = [0.0] * (len(dist) + 1)
+        for i, q in enumerate(dist):
+            nxt[i] += q * (1 - p)
+            nxt[i + 1] += q * p
+        dist = nxt
+    return sum(dist[k:])
+
+
 def stray_cells(cells):
     """Learned cells that are probably mislabelled: three votes or fewer, sitting where the cells around them (two
     cells out) clearly belong to another room. A cell that is merely alone is kept: a robot's path is thin. -> [key]"""
@@ -956,25 +968,21 @@ class Locator:
                 pass
         return False
 
-    def habit_near(self, vac, entity, block):
-        """[raised, samples] a level has shown with the robot's position in this block of its map or one next to it."""
-        table = ((self.M.get("_resp") or {}).get(vac) or {}).get(entity) or {}
-        bx, by = block
-        up = seen = 0
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                row = table.get(f"{bx + dx},{by + dy}")
-                if row:
-                    up, seen = up + row[0], seen + row[1]
-        return up, seen
+    def habit_at(self, vac, entity, block):
+        """[raised, samples] a level has shown with the robot's position in this block of its map. This block only:
+        two metres on, round a corner or down a hall, a sensor's view of the robot is a different one, and what it
+        reads there says nothing about here."""
+        row = (((self.M.get("_resp") or {}).get(vac) or {}).get(entity) or {}).get("%d,%d" % tuple(block))
+        return (row[0], row[1]) if row else (0, 0)
 
     def levels(self, vac, rc, now, moving, room):
         """Watched levels, "levels": {entity: label}: numbers that respond to a working robot, such as a presence
         radar's energy below the point where it would report a person. No room is assigned by hand. Each level's
         HABIT is learned instead, how often it reads raised with the robot's position in each two-metre block of its
         map, from runs on an empty floor; and then the habit judges the robot: when a level has read raised through
-        the last minutes far more than it ever has with the robot where the robot says it is, the position is what
-        is doubted, however live and self-consistent it looks. (A robot can trace a confident path in the wrong
+        the last minutes far more than its record allows for the blocks the robot claimed meanwhile (each sample
+        judged by the block it was taken in, and only where that block's habit is known), the position is what is
+        doubted, however live and self-consistent it looks. (A robot can trace a confident path in the wrong
         part of the house; nothing that trusts its position can notice.) Blocks, not rooms: a long hall is one room
         and a radar sees one end of it. The rooms the level's habit does fit become the evidence."""
         watched = rc.get("levels") or {}
@@ -1016,28 +1024,32 @@ class Locator:
             raised = value >= rest["base"] + max(3.0, rest["base"])
             window.append((now, raised, block))
             del window[:-1 - int(LEVEL_WINDOW_S / LEVEL_SAMPLE_S)]
-            here = []
-            for at, up, where in reversed(window):       # the unbroken stretch it has claimed this neighbourhood
-                if abs(where[0] - block[0]) > 1 or abs(where[1] - block[1]) > 1 or now - at > LEVEL_WINDOW_S:
-                    break
-                here.append(up)
             run = self.levelrun.setdefault(vac, {}).setdefault(entity, {})
             cell = run.setdefault("%d,%d" % block, [0, 0, room])
             if cell[1] < LEVEL_RUN_CAP:
                 cell[0], cell[1] = cell[0] + raised, cell[1] + 1
-            up, seen = self.habit_near(vac, entity, block)
-            if seen < LEVEL_MIN_SEEN or len(here) < LEVEL_MIN_N:
+            # Each recent sample is judged by the habit of the block the robot claimed when it was taken, and only
+            # where that block's habit is known: how likely is it that so many read raised, each by its own record?
+            known = []
+            for at, up, where in window:
+                if now - at <= LEVEL_WINDOW_S:
+                    was_up, seen = self.habit_at(vac, entity, where)
+                    if seen >= LEVEL_MIN_SEEN:
+                        known.append((up, was_up, seen, where))
+            if len(known) < LEVEL_MIN_N:
                 continue
             judged = True
-            k, n = sum(here), len(here)
-            odds = chance_at_least(k, n, (up + 1) / (seen + 2))
+            k, n = sum(sample[0] for sample in known), len(known)
+            odds = chance_at_least_each(k, [(was_up + 1) / (seen + 2) for _, was_up, seen, _ in known])
             if k / n >= 0.6 and odds < LEVEL_ODDS and (worst is None or odds < worst["odds"]):
-                known = rooms.get(entity) or {}
-                like = sorted((where for where, (r_up, r_seen) in known.items()
+                blocks = {where: (was_up, seen) for _, was_up, seen, where in known}
+                rated = rooms.get(entity) or {}
+                like = sorted((where for where, (r_up, r_seen) in rated.items()
                                if r_seen >= LEVEL_MIN_SEEN and (r_up + 1) / (r_seen + 2) >= 0.5 and where != room),
-                              key=lambda where: -known[where][0] / known[where][1])
+                              key=lambda where: -rated[where][0] / rated[where][1])
                 worst = {"by": entity, "label": label, "raised": k, "of": n, "place": room or "this part of its map",
-                         "odds": odds, "usual": [up, seen], "like": like}
+                         "odds": odds, "like": like,
+                         "usual": [sum(v[0] for v in blocks.values()), sum(v[1] for v in blocks.values())]}
         if worst:
             worst.update(since=(self.contra.get(vac) or {}).get("since", now), at=now)
             self.contra[vac] = worst
@@ -1481,7 +1493,7 @@ class Locator:
             if clash:
                 # a watched level contradicts where the robot says it is: its position is not a fact tonight
                 words = "%s has read raised %d of the last %d times, which it did %d of %d times before with the " \
-                        "robot around there" % (clash["label"], clash["raised"], clash["of"], clash["usual"][0],
+                        "robot there" % (clash["label"], clash["raised"], clash["of"], clash["usual"][0],
                                                 clash["usual"][1])
                 if clash["like"]:
                     words += "; it reads like that with the robot in " + " or ".join(clash["like"][:3])
