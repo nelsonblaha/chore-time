@@ -25,7 +25,12 @@ The data folder also holds `ledger.jsonl` (every event, append-only) and some sm
     {"id": "movie", "name": "Movie", "icon": "1f3ac", "cost": 15, "tv_minutes": 100,
      "together_cost": {"2": 12, "3": 10}},          // optional: what EACH kid pays when 2 or 3 watch together
     {"id": "vr", "name": "VR", "icon": "1f97d", "cost": 2, "minutes": 5, "break_min": 30,
-     "needs_ok": true}                               // optional: the kid ASKS; a grown-up accepts (it starts and is paid then) or says not now
+     "needs_ok": true},                              // optional: the kid ASKS; a grown-up accepts (it starts and is paid then) or says not now
+    {"id": "lights", "name": "Holiday lights", "icon": "1f384", "cost": 1,
+     "ha_run": {"script": "script.lights_show_toggle",   // optional: buying it starts a timed Home Assistant script
+                "timer": "timer.lights_show",            // the timer that script starts; while it runs nobody is charged again
+                "when": "binary_sensor.lights_season",   // optional: offered only while this is on
+                "minutes": 5}}                           // shown to the kid; no refund once it starts
   ],
   "bedtime": "20:30",                                 // or "off"
   "rewards_until": "19:30",                           // optional: no rewards from then until morning (brush-teeth time)

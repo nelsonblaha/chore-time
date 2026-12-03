@@ -323,6 +323,7 @@ HA_TOKEN_FILE = house_path(os.environ.get("HA_TOKEN_FILE") or HA.get("token_file
 LOCK = threading.Lock()
 PROJECT_LOCK = threading.Lock()
 TEAM_LOCK = threading.Lock()
+HA_RUN_LOCK = threading.Lock()
 SHARED_REWARD_LOCK = threading.Lock()
 TV_REWARD_LOCK = threading.Lock()
 CT_SWITCH = HA.get("chore_time_switch", "input_boolean.chore_time")      # mirrors chore time in HA
@@ -2183,6 +2184,52 @@ def reward_closed(r, now=None):
     return now >= now.replace(hour=h, minute=m, second=0, microsecond=0)
 
 
+def ha_run_read(reward, tok):
+    """Live state of a reward that starts a timed Home Assistant script. Unknown readings fail closed."""
+    from datetime import datetime
+    run = (reward or {}).get("ha_run") or {}
+    when = (ha_get(run["when"], tok) or {}).get("state") if run.get("when") else "on"
+    timer = (ha_get(run["timer"], tok) or {}) if run.get("timer") else {}
+    state, until = timer.get("state"), 0
+    if state == "active":
+        try:
+            until = datetime.fromisoformat(str((timer.get("attributes") or {}).get("finishes_at")).replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError):
+            until = 0
+    return {"available": bool(run.get("script")) and when == "on" and state in ("idle", "active", "paused"),
+            "running": state == "active", "until": until, "checked_at": time.time()}
+
+
+def ha_runs_refresh():
+    """Re-read every timed-script reward; True when what the kids should see has changed."""
+    tok = ha_token()
+    rows = {r["id"]: ha_run_read(r, tok) for r in cfg().get("rewards") or [] if r.get("ha_run")}
+    seen = lambda d: {k: (v.get("available"), v.get("running")) for k, v in (d or {}).items()}   # noqa: E731
+    changed = seen(GUARD.get("ha_runs")) != seen(rows)
+    GUARD["ha_runs"] = rows
+    return changed
+
+
+def watch_ha_runs():
+    while True:
+        try:
+            if ha_runs_refresh():
+                after_change()
+        except Exception as ex:  # noqa: BLE001
+            GUARD["ha_runs"] = {}
+            print("timed script reward watch error", ex, flush=True)
+        time.sleep(10)
+
+
+def ha_runs_public(now=None):
+    """What a kid's screen may show: a stale reading hides the reward instead of offering a dead button."""
+    now = time.time() if now is None else now
+    rows = (GUARD.get("ha_runs") or {}) if "GUARD" in globals() else {}
+    return {rid: {"available": bool(row.get("available")) and now - row.get("checked_at", 0) < 60,
+                  "running": bool(row.get("running")) and now - row.get("checked_at", 0) < 60,
+                  "until": row.get("until") or 0} for rid, row in rows.items()}
+
+
 def chore_closed(ch, board):
     """Why a chore is unavailable right now (``None`` means open).
 
@@ -2893,7 +2940,7 @@ def derive():
     undone = {e["ref"] for e in raw_evs if e["type"] == "undo"}
     refundable = {k["id"]: [] for k in c["kids"]}
     for e in raw_evs:
-        if e["type"] == "spend" and e["id"] not in undone and not e.get("with_buyer") \
+        if e["type"] == "spend" and e["id"] not in undone and not e.get("with_buyer") and not e.get("ha_run") \
                 and e.get("by") not in ("share_join", "share_resume") and time.time() - e["ts"] <= 120:
             refundable.setdefault(e["kid"], []).append({k: e.get(k) for k in ("id", "ts", "reward", "reward_name", "reward_icon", "cost", "tv", "group")})
     evs = [e for e in raw_evs if e["id"] not in undone]
@@ -3505,7 +3552,7 @@ def derive():
             "spotify_volume_cap": spotify_volume_cap_state(evs),
             "spotify_exempt_rooms": spotify_exempt_rooms(),
             "reward_block": reward_block_state(),
-            "kid_notes": kid_notes(evs), "requests": reward_requests(evs),
+            "kid_notes": kid_notes(evs), "requests": reward_requests(evs), "ha_runs": ha_runs_public(),
             "room_choices": (HOUSE.get("house_tasks") or {}).get("floors") or {}, "envelope": envelopes.public(),
             "next_step": {m: next_step(chores.get(a["chore"]) or {}, a.get("team") or [k], a) for k, a in active.items()
                           if (chores.get(a["chore"]) or {}).get("remind") for m in (a.get("team") or [k])}}
@@ -3715,8 +3762,9 @@ def push_state_sensor(state=None, last_result=None):
              "departure_house_tasks": state.get("departure_house_tasks"),
              "papers": state.get("papers"),
              "paper_scan_ready": state.get("paper_scan_ready"),
-             "kid_notes": state.get("kid_notes"), "requests": state.get("requests"),
-             "assist_requests": state.get("assist_requests"), "envelope": state.get("envelope"),
+             "kid_notes": state.get("kid_notes"), "requests": state.get("requests"), "ha_runs": state.get("ha_runs"),
+             "assist_requests": state.get("assist_requests"), "adult_first": state.get("adult_first"),
+             "envelope": state.get("envelope"),
              "adult_busy": state.get("adult_busy"), "adult_busy_until": state.get("adult_busy_until"),
              "reward_block": state.get("reward_block"),
              "next_step": state.get("next_step"),
@@ -5991,6 +6039,8 @@ class H(BaseHTTPRequestHandler):
             q_ = next((e for e in evs_ if e["type"] == "spend" and e["id"] == b.get("ref") and e["id"] not in undone_), None)
             if not q_ or q_.get("kid") != b.get("kid") or q_.get("with_buyer"):
                 return self.send(400, {"error": "nothing of yours to refund"})
+            if q_.get("ha_run"):
+                return self.send(409, {"error": "This one cannot be undone once it starts."})
             if time.time() - q_["ts"] > 120:
                 return self.send(409, {"error": "the 2-minute refund time has ended"})
             group_ = q_.get("group")
@@ -6174,6 +6224,32 @@ class H(BaseHTTPRequestHandler):
                 consent_["used"] = True
                 save_adult_requests()
             tvx = {}
+            run_ = rewards[b["reward"]].get("ha_run")
+            if run_:
+                # A reward that runs a timed Home Assistant script (a lights show). One paid start per run: a tap
+                # while it is already on, a retry, or a run somebody else started costs nothing and changes nothing.
+                with HA_RUN_LOCK:
+                    tok_ = ha_token()
+                    live_ = ha_run_read(rewards[b["reward"]], tok_)
+                    if not live_["available"]:
+                        return self.send(409, {"error": "That is not available right now."})
+                    if live_["running"] or time.time() - (GUARD.get("ha_run_started") or {}).get(b["reward"], 0) < 20:
+                        return self.send(409, {"error": "It is already on. Go look, it is free!", "running": True})
+                    if derive()["balance"][b["kid"]] < costs_[b["kid"]]:
+                        return self.send(409, {"error": "not enough points"})
+                    ha_call("script.turn_on", {"entity_id": run_["script"]}, tok_)
+                    deadline_ = time.time() + 8
+                    while True:
+                        live_ = ha_run_read(rewards[b["reward"]], tok_)
+                        if live_["running"] or time.time() >= deadline_:
+                            break
+                        time.sleep(0.4)
+                    if not live_["running"]:
+                        return self.send(409, {"error": "It did not start. No stars were spent. Try again."})
+                    GUARD.setdefault("ha_run_started", {})[b["reward"]] = time.time()
+                    GUARD.setdefault("ha_runs", {})[b["reward"]] = live_
+                    tvx = {"ha_run": True, "ha_until": live_["until"] or
+                           time.time() + max(1, int(run_.get("minutes") or 5)) * 60}
             setup_tv_ = rewards[b["reward"]].get("setup_tv")
             if setup_tv_ in TVS:
                 setup_min_ = max(1, min(60, int(rewards[b["reward"]].get("setup_tv_minutes") or 15)))
@@ -9426,6 +9502,8 @@ def start_modules():
         go("ha-sensors", push_state_sensor)
         if HUBS:
             go("hub-child-sessions", watch_hub_child_sessions)  # trusted foreground child per physical Hub
+        if any(r.get("ha_run") for r in cfg().get("rewards") or []):
+            go("ha-run-rewards", watch_ha_runs)       # season and running state of timed-script rewards
         go("ha-actions", watch_ha_actions)        # parent actions from HA dashboards (input_text relay)
         go("ha-events", watch_ha_events)          # phone/watch notification buttons
         go("home-days", watch_home_days)          # streaks skip days a kid was away

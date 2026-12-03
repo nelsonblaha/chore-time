@@ -5219,6 +5219,99 @@ class EachKidTeamAwards(Case):
         self.assertEqual(a.state()["active"]["zoe"]["team"], ["ava", "max", "zoe"])
 
 
+class TimedScriptReward(Case):
+    """A reward that starts a timed Home Assistant script: one paid start per run, never a refund."""
+
+    def setUp(self):
+        c = base_config()
+        c["rewards"].append({"id": "lights", "name": "Holiday lights", "icon": "1f384", "cost": 1,
+                             "ha_run": {"script": "script.lights_toggle", "timer": "timer.lights",
+                                        "when": "binary_sensor.lights_season", "minutes": 5}})
+        self.app = a = App(c)
+        self.s = a.s
+        a.set("binary_sensor.lights_season", "on")
+        a.set("timer.lights", "idle")
+        self.starts = []
+
+        def call(svc, data, tok):
+            a.calls.append((svc, data))
+            if svc == "script.turn_on" and data.get("entity_id") == "script.lights_toggle" and self.starts is not None:
+                self.starts.append(time.time())
+                a.set("timer.lights", "active", finishes_at=datetime.fromtimestamp(time.time() + 300, timezone.utc).isoformat())
+            return True
+        a.s.ha_call = call
+        for kid in ("ava", "max"):
+            self.assertEqual(a.post("/api/adjust", {"kid": kid, "points": 3, "by": "jordan", "reason": "seed"})[0], 200)
+
+    def test_a_start_costs_one_star_and_cannot_be_undone(self):
+        a = self.app
+        a.s.ha_runs_refresh()
+        self.assertEqual(a.state()["ha_runs"]["lights"]["available"], True)
+        code, reply = a.post("/api/spend", {"kid": "ava", "reward": "lights"})
+        self.assertEqual(code, 200, reply)
+        event = reply["event"]
+        self.assertEqual((event["cost"], event["ha_run"], len(self.starts)), (1, True, 1))
+        self.assertGreater(event["ha_until"], time.time() + 200)
+        self.assertEqual(reply["state"]["balance"]["ava"], 2)
+        self.assertEqual(reply["state"]["refundable"]["ava"], [])
+        self.assertEqual(reply["state"]["ha_runs"]["lights"]["running"], True)
+        code, reply = a.post("/api/refund", {"kid": "ava", "ref": event["id"]})
+        self.assertEqual(code, 409, reply)
+        a.set("timer.lights", "idle")   # switched off early from anywhere: the star stays spent
+        self.assertEqual(a.state()["balance"]["ava"], 2)
+
+    def test_a_running_show_is_free_and_never_toggled_or_charged_again(self):
+        a = self.app
+        self.assertEqual(a.post("/api/spend", {"kid": "ava", "reward": "lights"})[0], 200)
+        for kid in ("ava", "max"):   # a second tap, and a sibling arriving while it runs
+            code, reply = a.post("/api/spend", {"kid": kid, "reward": "lights"})
+            self.assertEqual((code, reply.get("running")), (409, True), reply)
+        self.assertEqual((len(self.starts), a.state()["balance"]["ava"], a.state()["balance"]["max"]), (1, 2, 3))
+        a.set("timer.lights", "idle")   # the timer has not been seen active yet on a quick retry
+        code, reply = a.post("/api/spend", {"kid": "max", "reward": "lights"})
+        self.assertEqual((code, reply.get("running"), len(self.starts)), (409, True, 1), reply)
+
+    def test_simultaneous_taps_start_and_charge_once(self):
+        a, replies = self.app, {}
+
+        def buy(kid):
+            replies[kid] = a.post("/api/spend", {"kid": kid, "reward": "lights"})
+        threads = [threading.Thread(target=buy, args=(kid,)) for kid in ("ava", "max")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(r[0] for r in replies.values()), [200, 409], replies)
+        self.assertEqual(len(self.starts), 1)
+        self.assertEqual(sorted(a.state()["balance"][k] for k in ("ava", "max")), [2, 3])
+
+    def test_a_show_somebody_else_started_is_free(self):
+        a = self.app
+        a.set("timer.lights", "active", finishes_at=datetime.fromtimestamp(time.time() + 120, timezone.utc).isoformat())
+        code, reply = a.post("/api/spend", {"kid": "ava", "reward": "lights"})
+        self.assertEqual((code, reply.get("running"), len(self.starts)), (409, True, 0), reply)
+        self.assertEqual(a.state()["balance"]["ava"], 3)
+
+    def test_out_of_season_unknown_or_unstarted_costs_nothing(self):
+        a = self.app
+        a.set("binary_sensor.lights_season", "off")
+        a.s.ha_runs_refresh()
+        self.assertEqual(a.state()["ha_runs"]["lights"]["available"], False)
+        self.assertEqual(a.post("/api/spend", {"kid": "ava", "reward": "lights"})[0], 409)
+        a.set("binary_sensor.lights_season", "on")
+        a.states.pop("timer.lights")   # Home Assistant cannot say: fail closed
+        self.assertEqual(a.post("/api/spend", {"kid": "ava", "reward": "lights"})[0], 409)
+        a.set("timer.lights", "idle")
+        self.starts = None   # the script is called but the timer never starts
+        real_time = a.s.time.time
+        code, reply = a.post("/api/spend", {"kid": "ava", "reward": "lights"})
+        self.assertEqual(code, 409, reply)
+        self.assertIn("No stars were spent", reply["error"])
+        self.assertEqual((a.state()["balance"]["ava"], real_time is a.s.time.time), (3, True))
+        self.assertEqual(a.post("/api/adjust", {"kid": "zoe", "points": 0, "by": "jordan", "reason": "none"})[0], 200)
+        self.assertEqual(a.post("/api/spend", {"kid": "zoe", "reward": "lights"})[0], 409)   # no stars
+
+
 class WindDown(Case):
     def test_only_rewards_with_an_evening_cutoff_close(self):
         c = base_config()
