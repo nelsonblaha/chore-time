@@ -104,6 +104,8 @@ LEVEL_WINDOW_S = 180        # ... and judged over this long
 LEVEL_MIN_N = 10            # samples in one claimed place before a level may contradict it
 LEVEL_MIN_SEEN = 20         # past samples with the robot in a place before the level's habit there is known
 LEVEL_ODDS = 1e-4           # how unlikely the window must be, by the level's own habit, to contradict the position
+LEVEL_NEVER = 0.05          # a block where a level has read raised no more often than this is one it does not see
+LEVEL_MIN_RUNS = 2          # ... and only once that rests on this many separate runs
 LEVEL_BLOCK = 2000          # mm: the side of the blocks of the robot's map a level's habit is kept by
 LEVEL_HOLD_S = 1800         # a contradiction stands this long without being confirmed again
 RUNS_KEPT = 30              # outings kept on the scoreboard, per robot
@@ -975,14 +977,24 @@ class Locator:
         row = (((self.M.get("_resp") or {}).get(vac) or {}).get(entity) or {}).get("%d,%d" % tuple(block))
         return (row[0], row[1]) if row else (0, 0)
 
+    def never_sees(self, vac, entity, block):
+        """[raised, samples] when this level, on enough samples over enough separate runs, has (all but) never read
+        raised with the robot in this block; else None. Only such blocks can contradict a position. Where a level
+        sometimes responds, how often depends on which side of the block the robot works and for how long, its
+        readings come in runs, and counting them as separate surprises cried wolf on a true position."""
+        row = (((self.M.get("_resp") or {}).get(vac) or {}).get(entity) or {}).get("%d,%d" % tuple(block))
+        if not row or row[1] < LEVEL_MIN_SEEN or (row[2] if len(row) > 2 else 1) < LEVEL_MIN_RUNS \
+                or row[0] > LEVEL_NEVER * row[1]:
+            return None
+        return row[0], row[1]
+
     def levels(self, vac, rc, now, moving, room):
         """Watched levels, "levels": {entity: label}: numbers that respond to a working robot, such as a presence
         radar's energy below the point where it would report a person. No room is assigned by hand. Each level's
         HABIT is learned instead, how often it reads raised with the robot's position in each two-metre block of its
         map, from runs on an empty floor; and then the habit judges the robot: when a level has read raised through
-        the last minutes far more than its record allows for the blocks the robot claimed meanwhile (each sample
-        judged by the block it was taken in, and only where that block's habit is known), the position is what is
-        doubted, however live and self-consistent it looks. (A robot can trace a confident path in the wrong
+        the last minutes in blocks where, over at least two runs, it has (all but) never read raised with the robot
+        there (each sample judged by the block it was taken in), the position is what is doubted, however live and self-consistent it looks. (A robot can trace a confident path in the wrong
         part of the house; nothing that trusts its position can notice.) Blocks, not rooms: a long hall is one room
         and a radar sees one end of it. The rooms the level's habit does fit become the evidence."""
         watched = rc.get("levels") or {}
@@ -1028,14 +1040,15 @@ class Locator:
             cell = run.setdefault("%d,%d" % block, [0, 0, room])
             if cell[1] < LEVEL_RUN_CAP:
                 cell[0], cell[1] = cell[0] + raised, cell[1] + 1
-            # Each recent sample is judged by the habit of the block the robot claimed when it was taken, and only
-            # where that block's habit is known: how likely is it that so many read raised, each by its own record?
+            # Each recent sample is judged by the record of the block the robot claimed when it was taken, and only
+            # where that record says the level does not see a robot there at all (never_sees): how likely is it that
+            # so many read raised, each by its own record?
             known = []
             for at, up, where in window:
                 if now - at <= LEVEL_WINDOW_S:
-                    was_up, seen = self.habit_at(vac, entity, where)
-                    if seen >= LEVEL_MIN_SEEN:
-                        known.append((up, was_up, seen, where))
+                    record = self.never_sees(vac, entity, where)
+                    if record:
+                        known.append((up, record[0], record[1], where))
             if len(known) < LEVEL_MIN_N:
                 continue
             judged = True
@@ -1077,8 +1090,11 @@ class Locator:
         rooms = self.M.setdefault("_resp_rooms", {}).setdefault(vac, {})
         for entity, blocks in run.items():
             for block, (up, seen, room) in blocks.items():
-                known = habit.setdefault(entity, {}).setdefault(block, [0, 0])
+                known = habit.setdefault(entity, {}).setdefault(block, [0, 0, 0])
                 known[0], known[1] = known[0] + up, known[1] + seen
+                if len(known) < 3:
+                    known.append(1)                 # (a record from before runs were counted: one run at least)
+                known[2] += 1
                 if room:
                     named = rooms.setdefault(entity, {}).setdefault(room, [0, 0])
                     named[0], named[1] = named[0] + up, named[1] + seen
@@ -1153,8 +1169,22 @@ class Locator:
         score, top = Counter(), {}
         events = self.ev.get(vac) or []
         supported_rooms = {e["room"] for e in events if not e.get("corroborate_only")}
+        # The robot's own word is one instrument read again and again: its newest reading replaces its older ones.
+        # (Left to add up, a minute of "Hall" outweighed the first "Corridor" for twenty seconds, and the published
+        # room trailed the robot through every doorway.)
+        newest = {}
+        for e in events:
+            if e["kind"] in OWN and e["at"] >= newest.get(e["src"], (0, None))[0]:
+                newest[e["src"]] = (e["at"], e["room"])
+        # ... and a position newer than its last named one, at a spot with no room learned yet, says the robot has
+        # moved on: the room its earlier positions named is no longer its reading
+        fix = self.xy.get(vac)
+        if fix and "position" in newest and fix[1] > newest["position"][0]:
+            newest["position"] = (fix[1], None)
         for e in events:
             if e.get("corroborate_only") and e["room"] not in supported_rooms:
+                continue
+            if e["kind"] in OWN and newest[e["src"]][1] != e["room"]:
                 continue
             w = self.rel(vac, e["src"], e["kind"]) * 0.5 ** ((now - e["at"]) / HALF_S)
             if e["kind"] in OWN and self.doubted(vac):
@@ -1575,6 +1605,20 @@ class Locator:
         if loc.get("contradicted_by") and loc["contradicted_by"] not in run["by"]:
             run["by"].append(loc["contradicted_by"])
 
+    def in_view_of(self, vac, rc, now):
+        """The watched levels that, by their own record, usually read raised with the robot in the block of its map
+        it is in now: what a robot here is expected to set off, for whoever must tell a robot from a person."""
+        xy = self.xy.get(vac)
+        if not xy or now - xy[1] > POS_TTL or self.doubted(vac):
+            return []
+        block = (xy[0][0] // LEVEL_BLOCK, xy[0][1] // LEVEL_BLOCK)
+        out = []
+        for entity in rc.get("levels") or {}:
+            up, seen = self.habit_at(vac, entity, block)
+            if seen >= LEVEL_MIN_SEEN and (up + 1) / (seen + 2) >= 0.5:
+                out.append({"entity": entity, "raised": up, "samples": seen})
+        return out
+
     def publish(self, vac, rc, loc, st, since, now=None):
         ent = rc.get("publish")
         if not ent:
@@ -1598,6 +1642,7 @@ class Locator:
                  "position_suspect": loc.get("position_suspect"),
                  "carried_from": loc.get("carried_from"), "carried_since": loc.get("carried_since"),
                  "contradicted_by": loc.get("contradicted_by"), "contradiction": loc.get("contradiction"),
+                 "in_view_of": self.in_view_of(vac, rc, now) if st not in DOCK_STATES else [],
                  "last_run": (((self.M.get("_runs") or {}).get(vac) or [None])[-1]),
                  "runs_kept": len((self.M.get("_runs") or {}).get(vac) or []),
                  "independent_confirmations": loc.get("independent_confirmations"), "disputed": loc.get("disputed"),

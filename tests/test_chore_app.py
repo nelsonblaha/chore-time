@@ -3893,7 +3893,7 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.L.floor_empty = lambda *a, **k: True
         self.L.M["_energy"] = {E: {"base": 3.0, "n": 50}}
         # its habit, from earlier runs: quiet with the robot in the Kitchen, raised with the robot in the Den
-        self.L.M["_resp"] = {self.V: {E: {"4,5": [2, 40], "5,5": [30, 40], "20,20": [30, 40]}}}
+        self.L.M["_resp"] = {self.V: {E: {"4,5": [2, 40, 3], "5,5": [30, 40, 3], "20,20": [30, 40, 3]}}}
         self.L.M["_resp_rooms"] = {self.V: {E: {"Kitchen": [2, 40], "Den": [30, 40]}}}
         level = {"state": "3"}
         self.ha[E] = lambda: level
@@ -3933,7 +3933,11 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.vac = {"state": "docked", "last_changed": self.iso(1500)}
         s = self.tick(1510)
         self.assertEqual(self.L.M["_resp_rooms"][self.V][E], {"Kitchen": [2, 40], "Den": [30, 40]})   # a doubted run
-        self.assertEqual(self.L.M["_resp"][self.V][E]["4,5"], [2, 40])                               # teaches nothing
+        self.assertEqual(self.L.M["_resp"][self.V][E]["4,5"], [2, 40, 3])                            # teaches nothing
+        self.assertEqual(self.L.never_sees(self.V, E, (4, 5)), (2, 40))
+        self.assertIsNone(self.L.never_sees(self.V, E, (5, 5)))       # it does see the robot there: no judge of it
+        self.L.M["_resp"][self.V][E]["4,5"] = [0, 40, 1]
+        self.assertIsNone(self.L.never_sees(self.V, E, (4, 5)))       # one run is not yet a habit
         self.assertIsNone(s["contradicted_by"])
 
     def test_a_sound_run_adds_to_a_levels_habit_and_people_about_silence_it(self):
@@ -3988,6 +3992,7 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.assertEqual((here[0] + next_door[0], here[1] + next_door[1]), (1, 10))   # kept block by block
         self.assertTrue(here[1] and next_door[1])
         self.assertEqual(self.L.habit_at(self.V, E, (9, 9)), (0, 0))
+        self.assertEqual({row[2] for row in self.L.M["_resp"][self.V][E].values()}, {1})   # one run so far
         self.assertAlmostEqual(self.loc.chance_at_least_each(2, [0.5, 0.5, 0.5]), 0.5)
         self.assertAlmostEqual(self.loc.chance_at_least_each(1, [0.1, 0.5]), 0.55)
         self.assertLess(self.loc.chance_at_least(10, 12, 0.16), 1e-5)
@@ -4023,6 +4028,37 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.pos = (31000, 30000)
         self.tick(1070)
         self.assertEqual(list(self.L.M[self.V][self.L.cell(31000, 30000)]), ["Den"])
+
+    def test_the_published_room_follows_the_robots_own_word_at_once(self):
+        self.L = self.fresh()
+        self.ha[self.R] = lambda: {"state": "Kitchen"}
+        self.vac = {"state": "cleaning", "last_changed": self.iso(900)}
+        for i, at in enumerate(range(1000, 1060, 5)):            # a minute of Kitchen
+            self.pos = (9100 + 300 * (i % 6), 10000)
+            s = self.tick(at)
+        self.assertEqual(s["state"], "Kitchen")
+        self.ha[self.R] = lambda: {"state": "Den"}               # through the doorway
+        self.pos = (20100, 10000)
+        s = self.tick(1060)
+        self.assertEqual(s["state"], "Den")                      # at the first reading, not twenty seconds on
+
+    def test_what_a_robot_here_is_expected_to_set_off_is_published(self):
+        E = "sensor.den_radar_energy"
+        rc = self.g["HOUSE"]["robot_locator"]["robots"][self.V]
+        rc["levels"] = {E: "the Den radar"}
+        self.L = self.fresh()
+        self.L.floor_empty = lambda *a, **k: True
+        self.L.M["_resp"] = {self.V: {E: {"4,5": [30, 40], "10,5": [0, 40]}}}
+        self.ha[E] = lambda: {"state": "3"}
+        self.ha[self.R] = lambda: {"state": "Kitchen"}
+        self.vac = {"state": "cleaning", "last_changed": self.iso(900)}
+        self.pos = (8100, 10000)
+        self.tick(1000)
+        s = self.tick(1010)
+        self.assertEqual(s["in_view_of"], [{"entity": E, "raised": 30, "samples": 40}])
+        self.pos = (20100, 10000)                                # a block where it has always read flat
+        self.tick(1020)
+        self.assertEqual(self.tick(1030)["in_view_of"], [])
 
     def test_each_outing_is_scored_and_the_latest_is_published(self):
         self.L = self.fresh()
