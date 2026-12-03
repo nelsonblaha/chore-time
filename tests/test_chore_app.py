@@ -2830,6 +2830,52 @@ class Vacuum(unittest.TestCase):
         self.assertEqual(third["action"], "clean_now_queued")
         self.assertEqual(self.p.D["manual_queue"][0]["rooms"], ["Kitchen"])
 
+    def test_an_evening_hold_keeps_vacancy_cleaning_for_later_but_never_a_clean_now(self):
+        va = self.va
+        self.addCleanup(setattr, va, "EVENING_HOLD", {})
+        va.EVENING_HOLD = {"when": "binary_sensor.window_lights_season", "sun": "sun.sun", "until": "23:00",
+                           "why": "the window lights have the lamps until then"}
+        self.S("binary_sensor.window_lights_season", "on")
+        self.S("sun.sun", "above_horizon")
+        self.S("binary_sensor.upstairs_motion_last_30_minutes", "off")
+        self.p.D["visits"]["Living Room"] = self.now[0] - 4 * 86400      # overdue, and the floor has been empty
+        self.S(va.REQUESTS, '{"Hall": %d}' % int(self.now[0] - 3600))    # and one room asked for at the next vacancy
+        self.at(19)
+        self.S("sun.sun", "below_horizon")
+        self.assertNotIn(va.CLEAN_SCRIPT, self.tick())
+        shown = [a[2] for a in self.posts if a[0] == va.PUBLISH][-1]
+        self.assertEqual(shown["why"], "waiting until 23:00: the window lights have the lamps until then")
+        self.assertEqual(shown["evening_hold_until"], datetime(2026, 11, 15, 23, 0).timestamp())
+        self.assertEqual(self.p.D["phase"], "idle")
+        self.assertTrue(self.p.D["evening_hold"])
+        pressed = self.p.button_request({"gesture": "double", "rooms": ["Kitchen"], "request_id": "now-1"})
+        self.assertEqual(pressed["action"], "clean_now_queued")          # an explicit clean now is not held
+        self.p.D["manual_queue"].clear()
+        self.at(23, 5)
+        self.assertIn(va.CLEAN_SCRIPT, self.tick())                       # the hold is over: the vacant floor is cleaned
+        self.assertFalse(self.p.D["evening_hold"])
+
+    def test_an_evening_hold_needs_its_season_and_the_sun_down(self):
+        va = self.va
+        self.addCleanup(setattr, va, "EVENING_HOLD", {})
+        va.EVENING_HOLD = {"when": "binary_sensor.window_lights_season", "sun": "sun.sun", "until": "23:00"}
+        self.at(16)
+        self.S("binary_sensor.window_lights_season", "on")
+        self.S("sun.sun", "above_horizon")
+        self.assertIsNone(self.p.evening_hold(self.now[0]))               # still daylight
+        self.S("sun.sun", "below_horizon")
+        self.assertEqual(self.p.evening_hold(self.now[0]),
+                         (datetime(2026, 11, 15, 23, 0).timestamp(), "evening hold"))
+        self.S("binary_sensor.window_lights_season", "off")
+        self.assertIsNone(self.p.evening_hold(self.now[0]))               # out of season
+        self.S("binary_sensor.window_lights_season", "unavailable")
+        self.assertIsNone(self.p.evening_hold(self.now[0]))               # unreadable: nothing is held
+        self.S("binary_sensor.window_lights_season", "on")
+        self.at(6)
+        self.assertIsNone(self.p.evening_hold(self.now[0]))               # dark before dawn is not the evening
+        self.at(23)
+        self.assertIsNone(self.p.evening_hold(self.now[0]))
+
     def test_a_room_marked_hours_ago_is_not_started_by_marking_it_again_on_an_occupied_floor(self):
         # The live case: a room marked in the early afternoon, the same button pressed once in the evening
         # with people downstairs. It stays marked, answers plainly, and no clean is queued or launched.

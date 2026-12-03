@@ -188,6 +188,8 @@ def configure(v):
     UNTIDY_BLOCKS, SMART = bool(v.get("untidy_blocks")), v.get("smart_mode")
     global ROOM_LEVEL_REQUESTS
     ROOM_LEVEL_REQUESTS = bool(v.get("room_level_requests"))
+    global EVENING_HOLD
+    EVENING_HOLD = dict(v.get("evening_hold") or {})
 
 
 # A PERSON coming onto this floor vs the robot tripping sensors: the robot sets off random sensors one at a time;
@@ -220,6 +222,7 @@ SEG_LIGHTS = {}   # segment -> room light-mode selects, lit white while the robo
 NIGHT_CARPET_OFF = False   # turn the robot's Carpet Boost off at night (vacuum.night_carpet_boost_off)
 VOICE = None          # optional robot voice-volume number: 0 at night, daytime level restored in the morning
 NIGHT = (20, 7)       # night hours: quietest suction, robot voice off
+EVENING_HOLD = {}     # {"when": entity, "sun": "sun.sun", "from": "12:00", "until": "23:00", "why": words}
 
 
 def epoch(s):
@@ -2353,6 +2356,29 @@ class Pilot:
             done.pop(k)
         self.log("dinner_reopen", jobs=jobs)
 
+    def evening_hold(self, now):
+        """vacuum.evening_hold: while its `when` entity is on, from `from` (noon) until `until` (23:00) the autopilot
+        starts nothing by itself, and with a `sun` entity only once the sun is down. For a house whose lamps are
+        busy with something else in the evening, so vacant-floor cleaning waits for good light. Rooms asked for at
+        the next vacancy wait too; an explicit clean-now job is never held and a run under way goes on. An entity
+        that cannot be read holds nothing. -> (until_ts, why) or None"""
+        cfg = EVENING_HOLD
+        if not cfg.get("when") or self.get(cfg["when"]).get("state") != "on":
+            return None
+        t = datetime.fromtimestamp(now)
+        try:
+            h0, m0 = (int(x) for x in str(cfg.get("from", "12:00")).split(":"))
+            h1, m1 = (int(x) for x in str(cfg.get("until", "23:00")).split(":"))
+            start = t.replace(hour=h0, minute=m0, second=0, microsecond=0)
+            until = t.replace(hour=h1, minute=m1, second=0, microsecond=0)
+        except ValueError:
+            return None
+        if not start <= t < until:
+            return None
+        if cfg.get("sun") and self.get(cfg["sun"]).get("state") != "below_horizon":
+            return None
+        return until.timestamp(), str(cfg.get("why") or "evening hold")
+
     def night_carpet(self):
         """Carpet Boost (full suction on rugs) off at night, back on by day. Not an official integration entity:
         sent as the robot's own set_carpet_mode command, once per change (vacuum.night_carpet_boost_off)."""
@@ -2571,12 +2597,21 @@ class Pilot:
                     start_quiet = self.start_quiet_s(now)
                     info["start_quiet_min"] = start_quiet // 60
                 tag = "🔍 tidiness check of %s (the robot explores it; if it gets stuck the kids rescue it): " % ", ".join(pr) if pr else ""
+                evening = self.evening_hold(now) if rooms else None
+                if bool(evening) != bool(D.get("evening_hold")):
+                    D["evening_hold"] = bool(evening)
+                    self.log("evening_hold" if evening else "evening_hold_over", rooms=rooms,
+                             until=evening[0] if evening else None)
+                if evening:
+                    info["evening_hold_until"] = evening[0]
                 if not rooms:
                     info.setdefault("why", "nothing due: every room is cleaned, blocked or not asked for")
                 elif not ok_robot and vs in ("cleaning", "returning", "paused"):
                     info["why"] = self.by_hand(vs, room)
                 elif not ok_robot:
                     info["why"] = "not starting: the robot is %s%s" % (vs, ", charging" if vs == "docked" else "")
+                elif evening:
+                    info["why"] = "waiting until %s: %s" % (hm(evening[0]), evening[1])
                 elif held:
                     last = (D["runs"] or [{}])[-1].get("why", "")
                     info["why"] = "not starting before %s: the last %d start(s) failed (%s)" % (
