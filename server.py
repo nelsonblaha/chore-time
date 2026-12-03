@@ -322,6 +322,7 @@ HA_URL = os.environ.get("HA_URL", HA.get("url", ""))
 HA_TOKEN_FILE = house_path(os.environ.get("HA_TOKEN_FILE") or HA.get("token_file")) or (DATA / "ha-token")
 LOCK = threading.Lock()
 PROJECT_LOCK = threading.Lock()
+TEAM_LOCK = threading.Lock()
 SHARED_REWARD_LOCK = threading.Lock()
 TV_REWARD_LOCK = threading.Lock()
 CT_SWITCH = HA.get("chore_time_switch", "input_boolean.chore_time")      # mirrors chore time in HA
@@ -6428,23 +6429,55 @@ class H(BaseHTTPRequestHandler):
             else:
                 ev = append({"type": "refeel", "ref": r["id"], "kid": r["kid"], "feeling": str(b.get("feeling"))[:10]})
         elif p == "/api/team":
-            mates = [k for k in (b.get("partners") or []) if k in kids and k != b.get("kid")]
-            if b.get("kid") not in kids or not mates:
-                return self.send(400, {"error": "pick a helper"})
-            act = st["active"].get(b["kid"])
-            cid_ = b.get("chore") or (act or {}).get("chore")
-            if solo_job(chores.get(cid_)):
-                return self.send(409, {"error": "everyone does this one on their own"})
-            owner = next((k for k, a in st["active"].items() if a["chore"] == cid_ and a.get("team") and a["team"][0] == k), None)
-            if owner and owner != b["kid"]:
-                return self.send(409, {"error": "only %s can add helpers" % owner})
-            if b.get("chore") in chores and (not act or act["chore"] != b["chore"]):
-                append({"type": "start", "kid": b["kid"], "chore": b["chore"]})
-                act = {"chore": b["chore"], "team": [b["kid"]]}
-            if not act:
-                return self.send(400, {"error": "start a chore first"})
-            members = list(dict.fromkeys((act.get("team") or [b["kid"]]) + mates))
-            ev = append({"type": "team", "chore": act["chore"], "members": members, "by": b["kid"]})
+            if b.get("join"):
+                # A job that pays every participant lets a kid add themselves to the team already working on it.
+                # Ordinary shared-prize teams stay under the control of the kid who started them.
+                joiner_, cid_ = b.get("kid"), b.get("chore")
+                if joiner_ not in kids or cid_ not in chores:
+                    return self.send(400, {"error": "unknown kid/chore"})
+                ch_ = chores[cid_]
+                if not ch_.get("each_kid") or solo_job(ch_):
+                    return self.send(409, {"error": "ask the kid who started it to add you"})
+                if ch_.get("only") and joiner_ not in ch_["only"]:
+                    return self.send(409, {"error": "This one isn't for you."})
+                if not is_here(ch_, c, joiner_):
+                    return self.send(409, {"error": "This job is at the other house."})
+                with TEAM_LOCK:   # two kids joining at once must both end up on the team
+                    now_ = derive()
+                    mine_ = now_["active"].get(joiner_)
+                    if mine_ and mine_["chore"] == cid_:
+                        return self.send(200, {"ok": True, "already": True, "state": now_})   # a second tap changes nothing
+                    if mine_ or any(project_.get("active_session") and
+                                    joiner_ in (project_["active_session"].get("team") or [])
+                                    for project_ in now_.get("projects") or []):
+                        return self.send(409, {"error": "Finish your other chore first."})
+                    owner_ = next((k for k, a in now_["active"].items()
+                                   if a["chore"] == cid_ and (a.get("team") or [k])[0] == k), None)
+                    if not owner_:
+                        return self.send(409, {"error": "Nobody is doing it right now. You can start it."})
+                    members_ = list(dict.fromkeys((now_["active"][owner_].get("team") or [owner_]) + [joiner_]))
+                    ev = append({"type": "team", "chore": cid_, "members": members_, "by": joiner_, "joined": joiner_})
+            else:
+                mates = [k for k in (b.get("partners") or []) if k in kids and k != b.get("kid")]
+                if b.get("kid") not in kids or not mates:
+                    return self.send(400, {"error": "pick a helper"})
+                with TEAM_LOCK:   # serialized with self-joins so neither drops the other's new member
+                    team_state_ = derive()
+                    act = team_state_["active"].get(b["kid"])
+                    cid_ = b.get("chore") or (act or {}).get("chore")
+                    if solo_job(chores.get(cid_)):
+                        return self.send(409, {"error": "everyone does this one on their own"})
+                    owner = next((k for k, a in team_state_["active"].items()
+                                  if a["chore"] == cid_ and a.get("team") and a["team"][0] == k), None)
+                    if owner and owner != b["kid"]:
+                        return self.send(409, {"error": "only %s can add helpers" % owner})
+                    if b.get("chore") in chores and (not act or act["chore"] != b["chore"]):
+                        append({"type": "start", "kid": b["kid"], "chore": b["chore"]})
+                        act = {"chore": b["chore"], "team": [b["kid"]]}
+                    if not act:
+                        return self.send(400, {"error": "start a chore first"})
+                    members = list(dict.fromkeys((act.get("team") or [b["kid"]]) + mates))
+                    ev = append({"type": "team", "chore": act["chore"], "members": members, "by": b["kid"]})
         elif p == "/api/rework":
             reps = {r["id"]: r for r in st["history"] if r.get("type") == "report"}
             r = reps.get(b.get("ref"))

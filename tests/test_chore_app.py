@@ -5082,6 +5082,94 @@ class EachKidTeamAwards(Case):
                                                   "points": report["points"]})[0], 200)
         self.assertEqual((a.state()["balance"]["ava"], a.state()["balance"]["max"]), (5, 5))
 
+    def groceries(self):
+        c = base_config()
+        c["chores"].append({"id": "groceries", "name": "Put away groceries", "icon": "1f6d2",
+                            "points": 5, "cooldown_h": 0, "on_demand": True, "each_kid": True})
+        a = App(c)
+        self.addCleanup(a.close)
+        self.assertEqual(a.post("/api/reopen", {"chore": "groceries", "by": "jordan"})[0], 200)
+        return a
+
+    def team_events(self, a):
+        return [e for e in a.s.read_events() if e["type"] == "team"]
+
+    def test_a_kid_joins_the_working_team_without_the_leader(self):
+        a = self.groceries()
+        self.assertEqual(a.post("/api/start", {"kid": "ava", "chore": "groceries"})[0], 200)
+        code, reply = a.post("/api/team", {"kid": "max", "chore": "groceries", "join": True})
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(reply["event"]["members"], ["ava", "max"])
+        active = reply["state"]["active"]
+        self.assertEqual((active["ava"]["team"], active["max"]["team"]), (["ava", "max"], ["ava", "max"]))
+        self.assertEqual(active["max"]["ts"], active["ava"]["ts"])   # one shared clock, started by the leader
+        self.assertEqual(a.post("/api/team", {"kid": "zoe", "chore": "groceries", "join": True})[0], 200)
+        code, reply = a.post("/api/report", {"kid": "max", "chore": "groceries", "feeling": "ok"})
+        self.assertEqual(code, 200, reply)
+        report = reply["event"]
+        self.assertEqual((report["points"], report["split"]), (15, {"max": 5, "ava": 5, "zoe": 5}))
+        self.assertEqual(a.post("/api/inspect", {"ref": report["id"], "by": "jordan", "ok": True,
+                                                  "points": report["points"]})[0], 200)
+        self.assertEqual([a.state()["balance"][k] for k in ("ava", "max", "zoe")], [5, 5, 5])
+
+    def test_a_second_join_tap_changes_nothing(self):
+        a = self.groceries()
+        a.post("/api/start", {"kid": "ava", "chore": "groceries"})
+        self.assertEqual(a.post("/api/team", {"kid": "max", "chore": "groceries", "join": True})[0], 200)
+        code, reply = a.post("/api/team", {"kid": "max", "chore": "groceries", "join": True})
+        self.assertEqual((code, reply.get("already")), (200, True))
+        self.assertEqual(len(self.team_events(a)), 1)
+        self.assertEqual(reply["state"]["active"]["max"]["team"], ["ava", "max"])
+
+    def test_simultaneous_joins_both_land_on_the_team(self):
+        a = self.groceries()
+        a.post("/api/start", {"kid": "ava", "chore": "groceries"})
+        replies = {}
+
+        def join(kid):
+            replies[kid] = a.post("/api/team", {"kid": kid, "chore": "groceries", "join": True})
+        threads = [threading.Thread(target=join, args=(kid,)) for kid in ("max", "zoe")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual([replies[k][0] for k in ("max", "zoe")], [200, 200], replies)
+        active = a.state()["active"]
+        for kid in ("ava", "max", "zoe"):
+            self.assertEqual(sorted(active[kid]["team"]), ["ava", "max", "zoe"])
+            self.assertEqual(active[kid]["team"][0], "ava")
+
+    def test_join_needs_a_working_team_and_a_free_kid(self):
+        a = self.groceries()
+        code, reply = a.post("/api/team", {"kid": "max", "chore": "groceries", "join": True})
+        self.assertEqual(code, 409, reply)   # nobody has started it
+        a.post("/api/start", {"kid": "ava", "chore": "groceries"})
+        self.assertEqual(a.post("/api/start", {"kid": "max", "chore": "kitchen"})[0], 200)
+        code, reply = a.post("/api/team", {"kid": "max", "chore": "groceries", "join": True})
+        self.assertEqual((code, reply["error"]), (409, "Finish your other chore first."))
+        self.assertEqual(a.state()["active"]["max"]["chore"], "kitchen")
+        self.assertEqual(self.team_events(a), [])
+        self.assertEqual(a.post("/api/team", {"kid": "nobody", "chore": "groceries", "join": True})[0], 400)
+
+    def test_ordinary_shared_prize_teams_stay_leader_controlled(self):
+        a = self.groceries()
+        self.assertEqual(a.post("/api/start", {"kid": "ava", "chore": "kitchen"})[0], 200)
+        code, reply = a.post("/api/team", {"kid": "max", "chore": "kitchen", "join": True})
+        self.assertEqual(code, 409, reply)
+        code, reply = a.post("/api/team", {"kid": "max", "chore": "kitchen", "partners": ["zoe"]})
+        self.assertEqual((code, reply["error"]), (409, "only ava can add helpers"))
+        self.assertEqual(a.state()["active"]["ava"]["team"], ["ava"])
+        self.assertNotIn("max", a.state()["active"])
+        self.assertEqual(a.post("/api/team", {"kid": "ava", "chore": "kitchen", "partners": ["max"]})[0], 200)
+        self.assertEqual(a.state()["active"]["max"]["team"], ["ava", "max"])
+
+    def test_the_leader_can_still_add_a_helper_after_a_self_join(self):
+        a = self.groceries()
+        a.post("/api/start", {"kid": "ava", "chore": "groceries"})
+        self.assertEqual(a.post("/api/team", {"kid": "max", "chore": "groceries", "join": True})[0], 200)
+        self.assertEqual(a.post("/api/team", {"kid": "ava", "chore": "groceries", "partners": ["zoe"]})[0], 200)
+        self.assertEqual(a.state()["active"]["zoe"]["team"], ["ava", "max", "zoe"])
+
 
 class WindDown(Case):
     def test_only_rewards_with_an_evening_cutoff_close(self):

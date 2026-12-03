@@ -1063,7 +1063,17 @@ function askChore(cid,fromDoing){L("ask_chore",{chore:cid});if(dressScreen(kid))
   if(saver&&(S.paused[saver].team||[saver]).indexOf(kid)<0){var SK=KI2(saver);L("chore_saved_by_other",{chore:cid,by:saver});
     modal('<div class="big">'+E(c.icon)+E("23f8")+'</div><div class="q">'+c.name+'</div><div class="q">'+E(SK.icon)+' '+SK.name+' is finishing this later.</div>');addOk();return}
   if(other){var lead=(S.active[other].team||[other])[0],LK=KI2(lead);L("chore_taken",{chore:cid,by:lead});
-    modal('<div class="big">'+E(c.icon)+'</div><div class="q">'+c.name+'</div><div class="q">'+E(LK.icon)+' '+LK.name+' is doing this.</div><div class="q" style="font-size:26px;opacity:.8">'+E("1f465")+' Ask '+LK.name+' to add you!</div>');return}
+    var canJoin=!!c.each_kid&&!soloJob(c)&&!(c.only&&c.only.indexOf(kid)<0);
+    modal('<div class="big">'+E(c.icon)+'</div><div class="q">'+c.name+'</div><div class="q">'+E(LK.icon)+' '+LK.name+' is doing this.</div>'+
+      (canJoin?'<div class="q" style="font-size:26px;opacity:.8">'+E("1f465")+' You can help too!'+(bd.price?' Everyone who helps gets '+bd.price+' '+E("2b50")+'.':'')+'</div>'+
+        '<div class="faces"><div class="btn yes" id="joinin" style="font-size:36px;font-weight:900;padding:12px 30px">'+E("1f91d")+' Join in</div></div>':
+        '<div class="q" style="font-size:26px;opacity:.8">'+E("1f465")+' Ask '+LK.name+' to add you!</div>'));
+    if($("joinin"))$("joinin").onclick=function(e){e.stopPropagation();if(this.dataset.busy)return;this.dataset.busy="1";L("team_join",{chore:cid,lead:lead});
+      api("/api/team",{kid:kid,chore:cid,join:true}).then(function(r){if(r.ok){S=r.state;renderKid()}
+        else{modal('<div class="big">'+E("1f6ab")+'</div><div class="q">'+safeText(r.error||"Can't do that")+'</div>');addOk();return}
+        var team=((S.active||{})[kid]||{}).team||[lead,kid];
+        modal('<div class="big">'+E(c.icon)+'</div><div class="q">'+E("1f91d")+' Team: '+teamIcons(team)+'</div><div class="q" style="font-size:24px;opacity:.75">'+(bd.price?'Everyone gets '+bd.price+' '+E("2b50")+' when it passes inspection.':'Tap I\'m done! when the job is finished.')+'</div>');chime([523,659,784]);addOk()})};
+    return}
   modal('<div class="big">'+E(c.icon)+'</div><div class="q">'+c.name+'</div>'+
     (c.trophy&&!bd.price?'':'<div class="q" style="font-size:30px">'+(bd.price==null?"A grown-up picks the "+E("2b50"):stars(bd.price)+" "+bd.price+" "+E("2b50"))+'</div>')+
     ((c.desc_for||{})[kid]||c.desc?'<div class="q" style="font-size:24px;opacity:.85">'+E("1f4cd")+' '+((c.desc_for||{})[kid]||c.desc)+'</div>':'')+
@@ -1444,7 +1454,7 @@ function teamUp(chore,partners){L("team_up",{chore:chore,partners:partners});
   api("/api/team",{kid:kid,chore:chore,partners:partners}).then(function(r){if(r.ok){S=r.state;renderKid()}
     else{modal('<div class="big">'+E("1f6ab")+'</div><div class="q">'+(r.error||"Can't do that")+'</div>');addOk();return}
     var c=S.config.chores.find(function(x){return x.id===chore})||{icon:"2b50",name:chore};
-    modal('<div class="big">'+E(c.icon)+'</div><div class="q">'+E("1f91d")+' Team: '+teamIcons([kid].concat(partners))+'</div><div class="q" style="font-size:24px;opacity:.75">You share the stars when it passes inspection.</div>');chime([523,659,784]);addOk()})}
+    modal('<div class="big">'+E(c.icon)+'</div><div class="q">'+E("1f91d")+' Team: '+teamIcons([kid].concat(partners))+'</div><div class="q" style="font-size:24px;opacity:.75">'+(c.each_kid&&(S.board[chore]||{}).price?'Everyone gets '+S.board[chore].price+' '+E("2b50")+' when it passes inspection.':'You share the stars when it passes inspection.')+'</div>');chime([523,659,784]);addOk()})}
 /* --- tap a record: start the chore to beat it, or hear why you can't right now --- */
 function recordTry(key){var R=(S.records||{})[key];if(!R)return;var cid=key.split("@")[0],size=R.size||1,c=S.config.chores.find(function(x){return x.id===cid});if(!c)return;
   var bd=S.board[cid]||{},holder=R.team?teamIcons(R.team):E(KI2(R.kid).icon),dn=["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
