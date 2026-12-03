@@ -3615,6 +3615,18 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.assertGreater(model["rooms"]["Hall"]["within"], 0.95)
         self.assertLess(model["rooms"]["Den"]["within"], 0.9)                       # the junk shows in the room's score
         self.assertIsNone(self.loc.outline_fit({"Den": cells["Den"], "Hall": cells["Hall"]}, {}))   # nothing drawn
+        # fitted again without the cells the first fit left far outside their room: they are counted, not used
+        trimmed = self.loc.outline_fit_trimmed(cells, {r: self.loc.shape_list(s) for r, s in outlines.items()})
+        self.assertEqual((trimmed["left_out"], trimmed["samples"]), (40, exact))
+        self.assertGreater(trimmed["rooms"]["Den"]["within"], 0.95)
+        self.assertEqual(self.loc.fit_summary(trimmed)["left_out"], 40)
+        self.assertLessEqual(trimmed["cost"], model["cost"])
+        fixed = self.loc.outline_fit(cells, {r: self.loc.shape_list(s) for r, s in outlines.items()}, scale=0.1)
+        self.assertEqual(fixed["scale"], 0.1)                                       # a known scale is kept, not fitted
+        clean = {room: points[:] for room, points in cells.items()}
+        clean["Den"], clean["Kitchen"] = clean["Den"][:-20], clean["Kitchen"][:-20]
+        self.assertEqual(self.loc.outline_fit_trimmed(clean, {r: self.loc.shape_list(s) for r, s in outlines.items()})
+                         ["left_out"], 0)
 
     def test_a_docked_robot_is_drawn_at_its_dock_and_reports_where_that_is_on_its_map(self):
         rc = self.g["HOUSE"]["robot_locator"]["robots"][self.V]
@@ -3846,6 +3858,23 @@ class RobotLocatorFreshness(unittest.TestCase):
         empty[0] = True
         self.tick(1170)
         self.assertEqual(self.L.M["_resp_rooms"][self.V][E], {"Kitchen": [1, 10]})
+        # a level is not read while something it names is moving in front of it, or just has
+        rc["levels"] = {E: {"label": "the Den radar", "mute": ["cover.den_shade"], "mute_s": 30}}
+        self.vac = {"state": "cleaning", "last_changed": self.iso(1180)}
+        shade = {"state": "opening", "last_updated": self.iso(1000)}
+        self.ha["cover.den_shade"] = lambda: shade
+        level["state"] = "50"
+        self.pos = (9100, 10000)
+        self.tick(1185)
+        self.assertNotIn(E, self.L.levelrun.get(self.V) or {})
+        shade.update(state="open", last_updated=self.iso(1170))
+        self.pos = (9400, 10000)
+        self.tick(1195)                                          # 25 s after it stopped: still muted
+        self.assertNotIn(E, self.L.levelrun.get(self.V) or {})
+        self.assertTrue(self.L.muted(rc["levels"][E], 1195))
+        self.assertFalse(self.L.muted(rc["levels"][E], 1201))
+        self.assertFalse(self.L.muted("the Den radar", 1195))
+        rc["levels"] = {E: "the Den radar"}
         # a level that says its own reading has run out is not sampled at all
         self.vac = {"state": "cleaning", "last_changed": self.iso(1200)}
         level.update(state="50", attributes={"valid_until": 1190})
@@ -3887,6 +3916,20 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.pos = (31000, 30000)
         self.tick(1070)
         self.assertEqual(list(self.L.M[self.V][self.L.cell(31000, 30000)]), ["Den"])
+
+    def test_every_learned_cell_keeps_its_first_and_latest_day(self):
+        L = self.fresh()
+        real = self.loc.time.time
+        try:
+            self.loc.time.time = lambda: 86400 * 100 + 5
+            L.learn(self.V, 50100, 50100, "Kitchen")
+            self.loc.time.time = lambda: 86400 * 103 + 5
+            L.learn(self.V, 50100, 50100, "Kitchen")
+            L.learn(self.V, 60100, 50100, "Den")
+        finally:
+            self.loc.time.time = real
+        when = L.M["_when"][self.V]
+        self.assertEqual((when[L.cell(50100, 50100)], when[L.cell(60100, 50100)]), ([100, 103], [103, 103]))
 
     def test_stray_cells_and_the_picture(self):
         cells = {"%d,%d" % (x, y): {"Kitchen": 2} for x in range(5) for y in range(4)}

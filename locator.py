@@ -28,7 +28,7 @@ motion sensor turning on is the robot passing, and teaches its outline that room
 "radars" can add drawing geometry and distance entities; "audio" can add numeric sound-level changes; "energy"
 ({entity: room}) adds levels that rise in a room while a moving robot is in it (a presence radar's energy number): the
 one outside source that may contradict the robot's own position, and what a jammed robot is last placed by.
-"levels" ({entity: label}) is the same kind of number with no room assigned by hand: its habit, how often it reads
+"levels" ({entity: label}, or {entity: {"label": ..., "mute": [entities], "mute_s": 30}}) is the same kind of number with no room assigned by hand: its habit, how often it reads
 raised with the robot's position in each two-metre block of its map, is learned from runs on an empty floor, and when
 it has read raised for minutes far more than it ever has with the robot thereabouts, the POSITION is doubted (`contradicted_by`,
 `contradiction`, `position_suspect`), nothing is drawn or taught from it, and the places the habit does fit become
@@ -115,6 +115,7 @@ PLAN_MAX_RMS = 60   # drawing units: a fit looser than this is not a position an
 PLAN_MARGIN = 30    # drawing units a position may sit outside its room's outline (walls, doorways) and still count
 ANCHOR_CELLS = 8    # a room anchors the robot-map -> drawing fit once this many of its cells are learned
 ANCHOR_REFIT_S = 60
+FIT_FAR = 160       # drawing units: a learned cell this far outside its own room's outline is left out of the fit
 
 
 def epoch(s):
@@ -270,8 +271,8 @@ def fit_summary(model):
     """What is published about a fit: how well it holds, and the rooms it rests on."""
     if not model:
         return None
-    info = {key: model[key] for key in ("samples", "rms", "within", "inside", "covered", "dock_error", "scale", "turn")
-            if model.get(key) is not None}
+    info = {key: model[key] for key in ("samples", "rms", "within", "inside", "covered", "dock_error", "scale", "turn",
+                                        "left_out") if model.get(key) is not None}
     if model.get("rooms"):
         info["rooms"] = sorted(model["rooms"])
     return info
@@ -302,13 +303,14 @@ def shapes_distance(shapes, x, y):
     return min(shape_distance(points, x, y) for points in shapes)
 
 
-def outline_fit(cells, shapes):
+def outline_fit(cells, shapes, start=None, scale=None):
     """The robot-map -> drawing fit from whole rooms. cells = {room: [(map_x, map_y)]} the robot has been in,
     shapes = {room: [outline, ...]} on the drawing. It can only turn, scale evenly, shift and mirror. It starts from
     the rooms' middles and is then moved until, both ways round, each room's cells lie inside that room's outline and
     each outline is covered by its cells: the second half matters, because stray cells all lie outside the house, and
     a fit judged only on the first half shrinks the map to tuck them in. Distances stop counting past FIT_CAP, so a
-    wrongly learned corner cannot drag it. -> the model with how well it fits, or None (under three rooms, or in a line)."""
+    wrongly learned corner cannot drag it. start: an earlier model to move on from instead of the rooms' middles.
+    -> the model with how well it fits (`cost`, lower is better), or None (under three rooms, or in a line)."""
     rooms = sorted(room for room in cells if shapes.get(room) and len(cells[room]) >= ANCHOR_CELLS)
     if len(rooms) < 3:
         return None
@@ -320,7 +322,7 @@ def outline_fit(cells, shapes):
     xy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
     if xx + yy <= 0 or (xx * yy - xy * xy) / ((xx + yy) / 2) ** 2 < 0.02:    # all in one line: it could flip over
         return None
-    start = similarity(pairs)
+    start = start or similarity(pairs)
     if not start:
         return None
     mirror = 1.0 if start["x"][0] * start["y"][1] - start["x"][1] * start["y"][0] > 0 else -1.0
@@ -369,8 +371,10 @@ def outline_fit(cells, shapes):
 
     cur = [math.degrees(math.atan2(start["y"][0], start["x"][0])), math.hypot(start["x"][0], start["y"][0]),
            start["x"][0] * cx + start["x"][1] * cy + start["x"][2], start["y"][0] * cx + start["y"][1] * cy + start["y"][2]]
+    if scale:                      # the scale is known (another robot of the same kind, on the same drawing)
+        cur[1] = scale
     best = measure(cur)[0]
-    step = [4.0, cur[1] * 0.08, 64.0, 64.0]
+    step = [4.0, 0.0 if scale else cur[1] * 0.08, 64.0, 64.0]
     for _ in range(400):
         moved = False
         for i in range(4):
@@ -390,7 +394,33 @@ def outline_fit(cells, shapes):
     total = lambda key: sum(rows[r][key] * rows[r]["cells"] for r in rooms) / n
     return {"x": mx_, "y": my_, "samples": n, "rooms": rows, "inside": round(total("inside"), 2),
             "within": round(total("within"), 2), "covered": round(cover, 2), "turn": round(cur[0], 1),
-            "scale": round(cur[1], 5), "mirror": mirror < 0}
+            "scale": round(cur[1], 5), "mirror": mirror < 0, "cost": round(best, 4)}
+
+
+def outline_fit_trimmed(cells, shapes):
+    """outline_fit, then once more without the cells the first fit leaves far outside their own room (FIT_FAR): a
+    trail of cells learned while the robot was carried, or while its position was wrong, is no part of the house.
+    They stay in the learned map; `left_out` says how many the fit did not use."""
+    model = outline_fit(cells, shapes)
+    if not model:
+        return None
+    kept, left_out = {}, 0
+    for room, points in cells.items():
+        if room not in model["rooms"]:
+            continue
+        near = [(x, y) for x, y in points
+                if shapes_distance(shapes[room], model["x"][0] * x + model["x"][1] * y + model["x"][2],
+                                   model["y"][0] * x + model["y"][1] * y + model["y"][2]) <= FIT_FAR]
+        left_out += len(points) - len(near)
+        kept[room] = near
+    if not left_out:
+        return dict(model, left_out=0)
+    # the search can settle in more than one place: try both from the rooms' middles and from the first fit, keep
+    # whichever fits the remaining cells better
+    tries = [m for m in (outline_fit(kept, shapes), outline_fit(kept, shapes, start=model)) if m]
+    if not tries:
+        return dict(model, left_out=0)
+    return dict(min(tries, key=lambda m: m["cost"]), left_out=left_out)
 
 
 def chance_at_least(k, n, p):
@@ -507,6 +537,9 @@ class Locator:
         cells = self.M.setdefault(vac, {})
         c = cells.setdefault(self.cell(x, y), {})
         c[room] = c.get(room, 0) + 1
+        day = int(time.time() // 86400)             # when: the first and the latest day anything was learned here
+        when = self.M.setdefault("_when", {}).setdefault(vac, {}).setdefault(self.cell(x, y), [day, day])
+        when[1] = day
         if proof:
             p = self.M.setdefault("_proof", {}).setdefault(vac, {}).setdefault(self.cell(x, y), {})
             p[room] = p.get(room, 0) + 1
@@ -904,6 +937,23 @@ class Locator:
         room = (loc or {}).get("room")
         return room if room and room != "unknown" and (loc or {}).get("source") in OWN else None
 
+    def muted(self, spec, now):
+        """A level may name things that disturb it ("mute": [entity, ...], "mute_s": 30): while one of them is
+        opening or closing, and for mute_s after its last update, the level is not read at all (a moving roller shade
+        in front of a radar looks like a robot)."""
+        if not isinstance(spec, dict):
+            return False
+        for other in spec.get("mute") or []:
+            got = self.g["ha_get"](other, self.tok)
+            if got.get("state") in ("opening", "closing"):
+                return True
+            try:
+                if now - datetime.fromisoformat(got["last_updated"]).timestamp() <= float(spec.get("mute_s", 30)):
+                    return True
+            except (KeyError, TypeError, ValueError):
+                pass
+        return False
+
     def habit_near(self, vac, entity, block):
         """[raised, samples] a level has shown with the robot's position in this block of its map or one next to it."""
         table = ((self.M.get("_resp") or {}).get(vac) or {}).get(entity) or {}
@@ -937,7 +987,10 @@ class Locator:
         block = (xy[0][0] // LEVEL_BLOCK, xy[0][1] // LEVEL_BLOCK) if xy and now - xy[1] <= POS_TTL else None
         rooms = (self.M.get("_resp_rooms") or {}).get(vac) or {}
         worst, judged = None, False
-        for entity, label in watched.items():
+        for entity, spec in watched.items():
+            label = spec if isinstance(spec, str) else (spec or {}).get("label") or entity
+            if self.muted(spec, now):
+                continue
             got = self.g["ha_get"](entity, self.tok)
             try:
                 value = float(got.get("state"))
@@ -1148,7 +1201,7 @@ class Locator:
         cached = self.anchor.get(vac)
         if not (cached and now - cached[0] < ANCHOR_REFIT_S) and not (
                 cached and now - cached[0] < FIT_REFIT_S and abs(count - cached[2]) * 20 < max(cached[2], 1)):
-            model = outline_fit(cells, shapes)
+            model = outline_fit_trimmed(cells, shapes)
             self.anchor[vac] = cached = (now, model, count)
             self.M.setdefault("_fit", {})[vac] = {"at": now, "model": model, "cells": count,
                                                    "shapes": hash_text(shape_key)}
