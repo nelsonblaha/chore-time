@@ -27,7 +27,12 @@ Optional per robot: "dock_room", the room reported while docked or charging (oth
 motion sensor turning on is the robot passing, and teaches its outline that room (confirmed a minute later).
 "radars" can add drawing geometry and distance entities; "audio" can add numeric sound-level changes; "energy"
 ({entity: room}) adds levels that rise in a room while a moving robot is in it (a presence radar's energy number): the
-one outside source that may contradict the robot's own position, and what a jammed robot is last placed by. These and
+one outside source that may contradict the robot's own position, and what a jammed robot is last placed by.
+"levels" ({entity: label}) is the same kind of number with no room assigned by hand: its habit, how often it reads
+raised with the robot's position in each two-metre block of its map, is learned from runs on an empty floor, and when
+it has read raised for minutes far more than it ever has with the robot thereabouts, the POSITION is doubted (`contradicted_by`,
+`contradiction`, `position_suspect`), nothing is drawn or taught from it, and the places the habit does fit become
+the evidence. These and
 camera/PIR events are attributed to the robot only when the robot estimate is in that room and retained occupancy
 says the room is clear. The published `explains` map lets other automations suppress a false person hypothesis;
 `plan_x`, `plan_y`, `plan_source`, and `plan_at` place the robot on the drawing. Sensor/map pairs are written to the
@@ -94,6 +99,14 @@ OWN = ("map", "position")   # the robot's own word, as against everything that w
 LIVE_S = 30                 # a position that moved this recently is a live reading
 SUSPECT_WEIGHT = 0.25       # what its own word is still worth once its position stood still while it "cleaned"
 ENERGY_LEARN = 20           # quiet readings before a level's resting value is trusted
+LEVEL_SAMPLE_S = 10         # a watched level is sampled this often during a run
+LEVEL_WINDOW_S = 180        # ... and judged over this long
+LEVEL_MIN_N = 10            # samples in one claimed place before a level may contradict it
+LEVEL_MIN_SEEN = 20         # past samples with the robot in a place before the level's habit there is known
+LEVEL_ODDS = 1e-4           # how unlikely the window must be, by the level's own habit, to contradict the position
+LEVEL_BLOCK = 2000          # mm: the side of the blocks of the robot's map a level's habit is kept by
+LEVEL_HOLD_S = 1800         # a contradiction stands this long without being confirmed again
+LEVEL_RUN_CAP = 40          # one run teaches a level's habit in one place at most this many samples
 LEARN_CONF = 0.7    # a fused estimate this sure teaches the room outlines
 PLAN_TTL = 15       # a direct plan-coordinate fix is intentionally short lived
 TRAIN_XY_TTL = 20   # pair sensor evidence only with a near-simultaneous robot-map position
@@ -380,6 +393,11 @@ def outline_fit(cells, shapes):
             "scale": round(cur[1], 5), "mirror": mirror < 0}
 
 
+def chance_at_least(k, n, p):
+    """The chance of k or more of n when each has chance p."""
+    return sum(math.comb(n, i) * p ** i * (1 - p) ** (n - i) for i in range(k, n + 1))
+
+
 def stray_cells(cells):
     """Learned cells that are probably mislabelled: three votes or fewer, sitting where the cells around them (two
     cells out) clearly belong to another room. A cell that is merely alone is kept: a robot's path is thin. -> [key]"""
@@ -458,6 +476,10 @@ class Locator:
         self.still = {}         # vacuum -> ((x, y), since): where its own position last moved from
         self.suspect = {}       # vacuum -> the still-since stamp of a position that stood still while "cleaning"
         self.carry = {}         # vacuum -> (room, at, source): its last placing by something other than itself
+        self.contra = {}        # vacuum -> why a watched level contradicts where the robot says it is
+        self.run_doubt = {}     # vacuum -> its position was doubted or corrected at some point in this run
+        self.levelwin = {}      # (vacuum, level entity) -> [(at, raised, place)] this run's recent samples
+        self.levelrun = {}      # vacuum -> {entity: {place: [raised, samples]}} this run, not yet added to the habit
         self.room_since = {}    # vacuum -> (the robot's own room report, since when it has read that)
         self.act = {}           # vacuum -> what the robot is doing this tick (state, suction, mop...): context for every sensor
         self.anchor = {}        # vacuum -> (fitted at, room outline model or None, learned cells it was fitted on)
@@ -870,12 +892,138 @@ class Locator:
             if base is not None and value >= base + float(cfg.get("rise", max(3.0, base))):
                 self.add(vac, entity, "energy", room, now, reading=value)
 
+    def doubted(self, vac):
+        """The robot's own position is not to be relied on: it stood still while "cleaning", or a watched level
+        contradicts it."""
+        return vac in self.suspect or vac in self.contra
+
+    def own_place(self, vac, loc):
+        """Where the robot's own position puts it: the drawn room when the position is inside one, else its room."""
+        if self.plan_room.get(vac) and self.plan_inside.get(vac):
+            return self.plan_room[vac]
+        room = (loc or {}).get("room")
+        return room if room and room != "unknown" and (loc or {}).get("source") in OWN else None
+
+    def habit_near(self, vac, entity, block):
+        """[raised, samples] a level has shown with the robot's position in this block of its map or one next to it."""
+        table = ((self.M.get("_resp") or {}).get(vac) or {}).get(entity) or {}
+        bx, by = block
+        up = seen = 0
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                row = table.get(f"{bx + dx},{by + dy}")
+                if row:
+                    up, seen = up + row[0], seen + row[1]
+        return up, seen
+
+    def levels(self, vac, rc, now, moving, room):
+        """Watched levels, "levels": {entity: label}: numbers that respond to a working robot, such as a presence
+        radar's energy below the point where it would report a person. No room is assigned by hand. Each level's
+        HABIT is learned instead, how often it reads raised with the robot's position in each two-metre block of its
+        map, from runs on an empty floor; and then the habit judges the robot: when a level has read raised through
+        the last minutes far more than it ever has with the robot where the robot says it is, the position is what
+        is doubted, however live and self-consistent it looks. (A robot can trace a confident path in the wrong
+        part of the house; nothing that trusts its position can notice.) Blocks, not rooms: a long hall is one room
+        and a radar sees one end of it. The rooms the level's habit does fit become the evidence."""
+        watched = rc.get("levels") or {}
+        if not watched:
+            return
+        if not self.floor_empty(rc, now):          # people about: a level says nothing about the robot
+            for entity in watched:
+                self.levelwin.pop((vac, entity), None)
+            self.contra.pop(vac, None)
+            return
+        xy = self.xy.get(vac)
+        block = (xy[0][0] // LEVEL_BLOCK, xy[0][1] // LEVEL_BLOCK) if xy and now - xy[1] <= POS_TTL else None
+        rooms = (self.M.get("_resp_rooms") or {}).get(vac) or {}
+        worst, judged = None, False
+        for entity, label in watched.items():
+            try:
+                value = float(self.g["ha_get"](entity, self.tok).get("state"))
+            except (TypeError, ValueError):
+                continue
+            rest = self.M.setdefault("_energy", {}).setdefault(entity, {"base": value, "n": 0})
+            if not moving:
+                rest["base"] = round(rest["base"] + (value - rest["base"]) * 0.05, 3)
+                rest["n"] = min(rest["n"] + 1, 100000)
+                if rest["n"] in (ENERGY_LEARN, 200, 2000):
+                    self.dirty = True
+                continue
+            if rest["n"] < ENERGY_LEARN or not block:
+                continue
+            window = self.levelwin.setdefault((vac, entity), [])
+            if window and now - window[-1][0] < LEVEL_SAMPLE_S:
+                continue
+            raised = value >= rest["base"] + max(3.0, rest["base"])
+            window.append((now, raised, block))
+            del window[:-1 - int(LEVEL_WINDOW_S / LEVEL_SAMPLE_S)]
+            here = []
+            for at, up, where in reversed(window):       # the unbroken stretch it has claimed this neighbourhood
+                if abs(where[0] - block[0]) > 1 or abs(where[1] - block[1]) > 1 or now - at > LEVEL_WINDOW_S:
+                    break
+                here.append(up)
+            run = self.levelrun.setdefault(vac, {}).setdefault(entity, {})
+            cell = run.setdefault("%d,%d" % block, [0, 0, room])
+            if cell[1] < LEVEL_RUN_CAP:
+                cell[0], cell[1] = cell[0] + raised, cell[1] + 1
+            up, seen = self.habit_near(vac, entity, block)
+            if seen < LEVEL_MIN_SEEN or len(here) < LEVEL_MIN_N:
+                continue
+            judged = True
+            k, n = sum(here), len(here)
+            odds = chance_at_least(k, n, (up + 1) / (seen + 2))
+            if k / n >= 0.6 and odds < LEVEL_ODDS and (worst is None or odds < worst["odds"]):
+                known = rooms.get(entity) or {}
+                like = sorted((where for where, (r_up, r_seen) in known.items()
+                               if r_seen >= LEVEL_MIN_SEEN and (r_up + 1) / (r_seen + 2) >= 0.5 and where != room),
+                              key=lambda where: -known[where][0] / known[where][1])
+                worst = {"by": entity, "label": label, "raised": k, "of": n, "place": room or "this part of its map",
+                         "odds": odds, "usual": [up, seen], "like": like}
+        if worst:
+            worst.update(since=(self.contra.get(vac) or {}).get("since", now), at=now)
+            self.contra[vac] = worst
+            for where in worst["like"][:2]:
+                self.add(vac, worst["by"], "energy", where, now, reading=worst["raised"])
+        elif vac in self.contra and judged and self.contra[vac]["by"] in watched \
+                and (vac, self.contra[vac]["by"]) in self.levelwin \
+                and self.levelwin[(vac, self.contra[vac]["by"])][-1][0] == now:
+            self.contra.pop(vac)        # the level that contradicted it has just been judged again, and no longer does
+        elif vac in self.contra and now - self.contra[vac]["at"] > LEVEL_HOLD_S:
+            self.contra.pop(vac)        # nothing has confirmed it for a long while
+        # Otherwise it stands: once shown wrong, the position is doubted until that level reads its usual way again
+        # where its habit is known, or the robot is home. Moving on to where no habit is known proves nothing.
+
+    def settle_levels(self, vac, sound):
+        """The run is over: what its levels read, block by block and room by room, joins their habit, unless the
+        position was doubted or corrected during the run (then where the robot said it was is not known to be where
+        it was)."""
+        run = self.levelrun.pop(vac, None) or {}
+        for key in [k for k in self.levelwin if k[0] == vac]:
+            self.levelwin.pop(key)
+        if not sound or not run:
+            return False
+        habit = self.M.setdefault("_resp", {}).setdefault(vac, {})
+        rooms = self.M.setdefault("_resp_rooms", {}).setdefault(vac, {})
+        for entity, blocks in run.items():
+            for block, (up, seen, room) in blocks.items():
+                known = habit.setdefault(entity, {}).setdefault(block, [0, 0])
+                known[0], known[1] = known[0] + up, known[1] + seen
+                if room:
+                    named = rooms.setdefault(entity, {}).setdefault(room, [0, 0])
+                    named[0], named[1] = named[0] + up, named[1] + seen
+        return True
+
     def gather(self, vac, rc, st, room_now, now, since=0, loc=None):
         """this tick's evidence from the robot, its map, the room sensors and the cameras"""
         out = st in ("cleaning",) + AWAY_STATES
         if not out:
             self.ev[vac] = []
             self.energy(vac, rc, now, False)        # home and quiet: the moment to learn each level's resting value
+            self.levels(vac, rc, now, False, None)
+            if st in DOCK_STATES and (vac in self.levelrun or vac in self.run_doubt):
+                if self.settle_levels(vac, not self.run_doubt.pop(vac, False)):
+                    self.dirty = True
+                self.contra.pop(vac, None)
             return
         if st == "cleaning" and room_now not in (None, "", "unknown", "unavailable"):
             self.add(vac, "map", "map", room_now, now)
@@ -916,13 +1064,16 @@ class Locator:
         if moving:
             self.audio(vac, rc, loc or {}, now)
         self.energy(vac, rc, now, moving)
+        self.levels(vac, rc, now, moving, self.own_place(vac, loc))
+        if self.doubted(vac):
+            self.run_doubt[vac] = True
         self.ev[vac] = [e for e in self.ev.get(vac) or [] if now - e["at"] <= WINDOW_S and e["at"] >= since]
         # a known-answer moment: the robot's map room and its learned position agree right now, and the position is
         # a live one, having moved in the last half minute (a frozen position agreeing with its own stale room
         # proves nothing, and must not mark down the sources that are right)
         m = [e for e in self.ev[vac] if e["src"] == "map" and e["at"] == now]
         p = [e for e in self.ev[vac] if e["src"] == "position" and e["at"] == now]
-        live = vac in self.still and now - self.still[vac][1] <= LIVE_S and vac not in self.suspect
+        live = vac in self.still and now - self.still[vac][1] <= LIVE_S and not self.doubted(vac)
         if m and p and m[0]["room"] == p[0]["room"] and live:
             self.grade(vac, m[0]["room"], now, skip=("map", "position"))
 
@@ -935,7 +1086,7 @@ class Locator:
             if e.get("corroborate_only") and e["room"] not in supported_rooms:
                 continue
             w = self.rel(vac, e["src"], e["kind"]) * 0.5 ** ((now - e["at"]) / HALF_S)
-            if e["kind"] in OWN and vac in self.suspect:
+            if e["kind"] in OWN and self.doubted(vac):
                 w *= SUSPECT_WEIGHT
             score[e["room"]] += w
             if w > top.get(e["room"], (0, None))[0]:
@@ -1099,7 +1250,8 @@ class Locator:
             # proves the POSITION wrong, and teaching that spot the room they named would be learning a falsehood.
             frozen = vac in self.suspect
             taught = None
-            if frozen:
+            self.run_doubt[vac] = True              # whatever this run's levels read, they are not added to the habit
+            if self.doubted(vac):
                 pass
             elif xy[0] and abs(xy[1] - at) <= TRUTH_SLACK_S:
                 taught = xy[0]
@@ -1187,7 +1339,7 @@ class Locator:
             # error it can flip: its room teaches the outline only once it has read the same for a while, while the
             # robot is really cleaning and its position is moving.
             settled = now - self.room_since[vac][1] >= ROOM_SETTLE_S and now - since >= ROOM_SETTLE_S \
-                and vac not in self.suspect
+                and not self.doubted(vac)
             if st == "cleaning" and room_now not in (None, "", "unknown", "unavailable") \
                     and settled and now - self.last.get(vac, 0) >= LEARN_S:
                 self.last[vac] = now
@@ -1206,7 +1358,7 @@ class Locator:
                 xy = self.xy.get(vac)
                 # (never from a suspect position: whatever placed the robot then, it is not at that spot)
                 if conf >= LEARN_CONF and xy and now - xy[1] <= LOCATE_S and src != "position" \
-                        and vac not in self.suspect \
+                        and not self.doubted(vac) \
                         and (src != "map" or settled) and now - self.learned.get(vac, 0) >= LEARN_S:
                     self.learned[vac] = now
                     self.learn(vac, *xy[0], room, proof=src != "map")
@@ -1214,7 +1366,7 @@ class Locator:
             # Something other than the robot placed it while its own position stood frozen: that is the last real
             # sighting there will be once its motors stop (a stopped robot is invisible to the sensors that saw it
             # move), so it is carried until the position moves again or the robot is home, never dropped.
-            if vac not in self.suspect or st in DOCK_STATES:
+            if not self.doubted(vac) or st in DOCK_STATES:
                 self.carry.pop(vac, None)
             elif loc.get("source") == "fused" and loc.get("fused_from") not in OWN + (None,):
                 self.carry[vac] = (loc["room"], now, loc["fused_from"])
@@ -1222,9 +1374,11 @@ class Locator:
                 held = self.carry[vac]
                 loc.update(room=held[0], source="carried", observed_at=now, carried_from=held[2], carried_since=held[1],
                            confidence=min(loc.get("confidence") or 0.5, 0.5),
-                           why="its own position stopped moving %d min ago; last placed in %s by %s %d min ago, "
-                               "before it stopped" % ((now - self.still[vac][1]) // 60 if vac in self.still else 0,
-                                                      held[0], held[2], (now - held[1]) // 60))
+                           why=("%s; last placed in %s by %s %d min ago, before it stopped" % (
+                               "its own position was contradicted" if vac in self.contra else
+                               "its own position stopped moving %d min ago" % (
+                                   (now - self.still[vac][1]) // 60 if vac in self.still else 0),
+                               held[0], (self.contra.get(vac) or {}).get("label") or held[2], (now - held[1]) // 60)))
                 loc.pop("held_since", None)
             if self.xy.get(vac) and now - self.xy[vac][1] <= POS_TTL:
                 loc["xy"] = self.xy[vac][0]
@@ -1264,9 +1418,26 @@ class Locator:
                                      "stopped updating and it is somewhere else" % (
                                          loc["still_s"] // 60, "while cleaning" if st == "cleaning" else
                                          "since before it stopped")
+            clash = self.contra.get(vac) if st not in DOCK_STATES else None
+            if clash:
+                # a watched level contradicts where the robot says it is: its position is not a fact tonight
+                words = "%s has read raised %d of the last %d times, which it did %d of %d times before with the " \
+                        "robot around there" % (clash["label"], clash["raised"], clash["of"], clash["usual"][0],
+                                                clash["usual"][1])
+                if clash["like"]:
+                    words += "; it reads like that with the robot in " + " or ".join(clash["like"][:3])
+                loc.update(position_suspect=True, contradicted_by=clash["by"], contradiction=words)
+                if loc.get("confidence") is not None:
+                    loc["confidence"] = min(loc["confidence"], DISPUTED_CONF)
+                if loc.get("source") != "carried":
+                    loc["why"] = "its own position has been in doubt since %s, when it said %s: %s" % (
+                        datetime.fromtimestamp(clash["since"]).strftime("%H:%M"), clash["place"], words)
             final_room = loc["room"]
             loc["explains"] = self.explains(vac, final_room, now) if final_room != "unknown" else {}
             plan = self.plan_position(vac, final_room, now) if final_room != "unknown" else None
+            if clash and plan and plan[2] == "room_outlines":
+                plan = None                         # a contradicted position is not drawn
+                self.plan_why[vac] = "its own position is contradicted by " + clash["label"]
             dock = shape_xy(rc.get("dock"))
             if st in DOCK_STATES and dock:
                 # on its dock it is where the dock is drawn; a quiet moment to keep the fit current, and to show it
@@ -1307,6 +1478,7 @@ class Locator:
                  "still_s": loc.get("still_s"), "stalled": loc.get("stalled"),
                  "position_suspect": loc.get("position_suspect"),
                  "carried_from": loc.get("carried_from"), "carried_since": loc.get("carried_since"),
+                 "contradicted_by": loc.get("contradicted_by"), "contradiction": loc.get("contradiction"),
                  "independent_confirmations": loc.get("independent_confirmations"), "disputed": loc.get("disputed"),
                  "corrections": ((self.M.get("_score") or {}).get(vac) or {}).get("corrections", 0),
                  "correction_misses": ((self.M.get("_score") or {}).get(vac) or {}).get("misses", 0),

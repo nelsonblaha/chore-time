@@ -2936,6 +2936,10 @@ class Vacuum(unittest.TestCase):
                plan_source="room_outlines", observed_at=self.now[0] - 5, expires_at=self.now[0] + 55)
         self.assertIn("stopped in Kitchen by the floor drawing (its own map calls that spot Hallway; the robot's own "
                       "map, 30% sure) after", self.p.doing(self.p.D, "error"))
+        self.S("sensor.robot_room_live", "Hallway", source="map", confidence=0.3, observed_at=self.now[0] - 5,
+               expires_at=self.now[0] + 55, contradiction="the Den radar has read raised 12 of the last 19 times")
+        self.assertIn("stopped in Hallway (the robot's own map, 30% sure), but that position is in doubt: the Den radar "
+                      "has read raised 12 of the last 19 times after", self.p.doing(self.p.D, "error"))
         self.S("sensor.robot_room_live", "unknown")
         self.assertIn("stopped in Kitchen after", self.p.doing(self.p.D, "error"))     # no locator room: as before
 
@@ -3766,6 +3770,85 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.assertIn("last placed in Den by sensor.den_radar_energy", s["why"])
         self.vac = {"state": "docked", "last_changed": self.iso(1505)}
         self.assertIsNone(self.tick(1510)["carried_from"])
+
+    def test_a_level_that_contradicts_its_own_habit_casts_doubt_on_a_moving_position(self):
+        E = "sensor.den_radar_energy"
+        rc = self.g["HOUSE"]["robot_locator"]["robots"][self.V]
+        rc["levels"] = {E: "the Den radar"}
+        self.L = self.fresh()
+        self.L.floor_empty = lambda *a, **k: True
+        self.L.M["_energy"] = {E: {"base": 3.0, "n": 50}}
+        # its habit, from earlier runs: quiet with the robot in the Kitchen, raised with the robot in the Den
+        self.L.M["_resp"] = {self.V: {E: {"4,5": [2, 30], "5,5": [0, 10], "20,20": [30, 40]}}}
+        self.L.M["_resp_rooms"] = {self.V: {E: {"Kitchen": [2, 40], "Den": [30, 40]}}}
+        level = {"state": "3"}
+        self.ha[E] = lambda: level
+        self.ha[self.R] = lambda: {"state": "Kitchen"}
+        self.vac = {"state": "cleaning", "last_changed": self.iso(900)}
+        x = [9000]
+
+        def step(at):
+            x[0] = 9100 + (x[0] - 9000 + 300) % 1800             # a live, moving position, always in the Kitchen
+            self.pos = (x[0], 10000)
+            return self.tick(at)
+        for at in range(1000, 1200, 10):
+            s = step(at)
+        self.assertEqual((s["state"], s["contradicted_by"], s["position_suspect"]), ("Kitchen", None, None))
+        level["state"] = "14"                                    # and now the Den radar reads as if it were there
+        for at in range(1200, 1290, 10):
+            s = step(at)
+        self.assertIsNone(s["contradicted_by"])                  # nine samples are not yet enough
+        for at in range(1290, 1340, 10):
+            s = step(at)
+        self.assertEqual((s["state"], s["source"], s["contradicted_by"], s["position_suspect"], s["confidence"] <= 0.3),
+                         ("Den", "fused", E, True, True))
+        self.assertIn("its own position has been in doubt since ", s["why"])
+        self.assertIn(", when it said Kitchen: the Den radar has read raised", s["why"])
+        self.assertIn("2 of 40 times before with the robot around there; it reads like that with the robot in Den",
+                      s["why"])
+        cells = dict(self.L.M[self.V])
+        for at in range(1340, 1400, 10):
+            s = step(at)
+        self.assertEqual({k: v for k, v in self.L.M[self.V].items() if "Den" in v}, {})   # nothing taught from it
+        self.vac = {"state": "error", "last_changed": self.iso(1405)}
+        level["state"] = "3"
+        s = self.tick(1410)
+        s = self.tick(1470)
+        self.assertEqual((s["state"], s["source"]), ("Den", "carried"))
+        self.assertIn("its own position was contradicted; last placed in Den by the Den radar", s["why"])
+        self.vac = {"state": "docked", "last_changed": self.iso(1500)}
+        s = self.tick(1510)
+        self.assertEqual(self.L.M["_resp_rooms"][self.V][E], {"Kitchen": [2, 40], "Den": [30, 40]})   # a doubted run
+        self.assertEqual(self.L.M["_resp"][self.V][E]["4,5"], [2, 30])                               # teaches nothing
+        self.assertIsNone(s["contradicted_by"])
+
+    def test_a_sound_run_adds_to_a_levels_habit_and_people_about_silence_it(self):
+        E = "sensor.den_radar_energy"
+        rc = self.g["HOUSE"]["robot_locator"]["robots"][self.V]
+        rc["levels"] = {E: "the Den radar"}
+        self.L = self.fresh()
+        empty = [True]
+        self.L.floor_empty = lambda *a, **k: empty[0]
+        self.L.M["_energy"] = {E: {"base": 3.0, "n": 50}}
+        level = {"state": "3"}
+        self.ha[E] = lambda: level
+        self.ha[self.R] = lambda: {"state": "Kitchen"}
+        self.vac = {"state": "cleaning", "last_changed": self.iso(900)}
+        for i, at in enumerate(range(1000, 1100, 10)):
+            self.pos = (9100 + 300 * (i % 6), 10000)
+            level["state"] = "12" if i == 3 else "3"
+            self.tick(at)
+        empty[0] = False                                         # somebody comes in: the level is theirs now
+        level["state"] = "40"
+        for at in range(1100, 1160, 10):
+            self.tick(at)
+        self.vac = {"state": "docked", "last_changed": self.iso(1165)}
+        empty[0] = True
+        self.tick(1170)
+        self.assertEqual(self.L.M["_resp_rooms"][self.V][E], {"Kitchen": [1, 10]})
+        self.assertEqual(self.L.habit_near(self.V, E, (4, 5)), (1, 10))
+        self.assertLess(self.loc.chance_at_least(10, 12, 0.16), 1e-5)
+        self.assertGreater(self.loc.chance_at_least(12, 12, 0.5), 1e-4)
 
     def test_a_level_is_no_evidence_with_people_about_or_without_a_resting_value(self):
         rc = self.g["HOUSE"]["robot_locator"]["robots"][self.V]

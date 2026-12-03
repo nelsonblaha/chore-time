@@ -2964,7 +2964,10 @@ class Pilot:
             text += ", %d%% sure" % round(100 * sure)
         if attrs.get("stalled") or (numeric(attrs.get("still_s")) and attrs["still_s"] >= 180):
             text += ", not moved for %d min" % round(attrs["still_s"] / 60)
-        return text + ")"
+        text += ")"
+        if attrs.get("contradiction"):       # look where the sensor points, not where the robot says
+            text += ", but that position is in doubt: " + str(attrs["contradiction"])
+        return text
 
     def doing(self, D, vs):
         """one sentence: what a run is doing now"""
