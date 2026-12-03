@@ -4060,6 +4060,46 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.tick(1020)
         self.assertEqual(self.tick(1030)["in_view_of"], [])
 
+    def test_a_detector_rising_where_the_robot_usually_sets_it_off_is_explained_from_its_position(self):
+        E, D = "sensor.den_radar_energy", "binary_sensor.den_radar_presence"
+        rc = self.g["HOUSE"]["robot_locator"]["robots"][self.V]
+        rc["levels"] = {E: {"label": "the Den radar", "explains": D}}
+        self.L = self.fresh()
+        self.L.floor_empty = lambda *a, **k: True
+        self.L.M["_resp"] = {self.V: {E: {"4,5": [30, 40], "10,5": [0, 40]}}}
+        det = {"state": "off", "last_changed": self.iso(500)}
+        self.ha[E], self.ha[D] = (lambda: {"state": "3"}), (lambda: det)
+        self.ha[self.R] = lambda: {"state": "Kitchen"}           # the robot is in the Kitchen, the radar in the Den
+        self.vac = {"state": "cleaning", "last_changed": self.iso(900)}
+        self.pos = (8100, 10000)
+        self.assertEqual(self.tick(1000)["explains"], {})        # nothing has risen
+        det.update(state="on", last_changed=self.iso(1003))
+        row = self.tick(1005)["explains"][D]
+        self.assertEqual((row["robot"], row["room"], row["kind"], row["observed_at"], row["valid_until"]),
+                         (self.V, "Kitchen", "radar", 1003, 1063))
+        self.assertEqual((row["position_at"], row["position_source"], row["independent_position"], row["confidence"]),
+                         (1000, "native_navigation", True, 0.74))   # where it was 3 s before the rise
+        self.assertNotIn(D, self.tick(1070)["explains"])         # a minute on, the rise is old news
+        det.update(state="on", last_changed=self.iso(1100))      # it rises again with the robot where it never has
+        self.pos = (20100, 10000)
+        self.tick(1100)
+        self.assertEqual(self.tick(1105)["explains"], {})
+        self.assertEqual(self.L.levelrun, {})                    # (a level without a resting value is not sampled)
+        rc["levels"][D] = "the Den radar itself"                 # the detector watched as a level: on is raised
+        self.pos = (8100, 10000)
+        self.tick(1120)
+        self.assertEqual(self.L.levelrun[self.V][D]["4,5"][:2], [1, 1])
+        self.L.M["_resp"][self.V][E]["4,5"] = [1, 40]            # the energy has hardly responded here, the
+        self.L.M["_resp"][self.V][D] = {"4,5": [9, 40]}          # detector itself a few times: its record is used
+        det.update(state="on", last_changed=self.iso(1133))
+        self.assertEqual(self.tick(1135)["explains"][D]["confidence"], 0.24)
+        self.L.M["_resp"][self.V][D] = {"4,5": [2, 40]}          # twice in forty is not a record of responding
+        self.assertEqual(self.tick(1140)["explains"], {})
+        self.pos = (8100, 10000)                                 # and a robot that is stopped sets nothing off
+        self.vac = {"state": "paused", "last_changed": self.iso(1150)}
+        det.update(state="on", last_changed=self.iso(1203))
+        self.assertEqual(self.tick(1205)["explains"], {})
+
     def test_each_outing_is_scored_and_the_latest_is_published(self):
         self.L = self.fresh()
         self.ha[self.R] = lambda: {"state": "Kitchen"}

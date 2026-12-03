@@ -106,6 +106,8 @@ LEVEL_MIN_SEEN = 20         # past samples with the robot in a place before the 
 LEVEL_ODDS = 1e-4           # how unlikely the window must be, by the level's own habit, to contradict the position
 LEVEL_NEVER = 0.05          # a block where a level has read raised no more often than this is one it does not see
 LEVEL_MIN_RUNS = 2          # ... and only once that rests on this many separate runs
+VIEW_MIN_UP = 3             # ... and only where it, or the detector it stands for, has responded this often
+VIEW_POS_S = 15             # a rise is explained by where the robot was within this many seconds of it
 LEVEL_BLOCK = 2000          # mm: the side of the blocks of the robot's map a level's habit is kept by
 LEVEL_HOLD_S = 1800         # a contradiction stands this long without being confirmed again
 RUNS_KEPT = 30              # outings kept on the scoreboard, per robot
@@ -525,6 +527,7 @@ class Locator:
         self.run_doubt = {}     # vacuum -> its position was doubted or corrected at some point in this run
         self.run = {}           # vacuum -> the tally of the outing it is on (score)
         self.levelwin = {}      # (vacuum, level entity) -> [(at, raised, place)] this run's recent samples
+        self.trail = {}         # vacuum -> [(at, (x, y), moving)] its own position over the last minutes
         self.levelrun = {}      # vacuum -> {entity: {place: [raised, samples]}} this run, not yet added to the habit
         self.room_since = {}    # vacuum -> (the robot's own room report, since when it has read that)
         self.act = {}           # vacuum -> what the robot is doing this tick (state, suction, mop...): context for every sensor
@@ -1014,26 +1017,31 @@ class Locator:
             if self.muted(spec, now):
                 continue
             got = self.g["ha_get"](entity, self.tok)
+            switch = got.get("state") in ("on", "off")      # a detector itself is watched too: raised is "on"
             try:
-                value = float(got.get("state"))
+                value = float(got.get("state") == "on") if switch else float(got.get("state"))
                 until = (got.get("attributes") or {}).get("valid_until")
                 if until is not None and float(until) < now:
                     continue                        # the sensor says its own reading has run out
             except (TypeError, ValueError):
                 continue
-            rest = self.M.setdefault("_energy", {}).setdefault(entity, {"base": value, "n": 0})
-            if not moving:
-                rest["base"] = round(rest["base"] + (value - rest["base"]) * 0.05, 3)
-                rest["n"] = min(rest["n"] + 1, 100000)
-                if rest["n"] in (ENERGY_LEARN, 200, 2000):
-                    self.dirty = True
-                continue
-            if rest["n"] < ENERGY_LEARN or not block:
-                continue
+            if switch:
+                if not moving or not block:
+                    continue
+            else:
+                rest = self.M.setdefault("_energy", {}).setdefault(entity, {"base": value, "n": 0})
+                if not moving:
+                    rest["base"] = round(rest["base"] + (value - rest["base"]) * 0.05, 3)
+                    rest["n"] = min(rest["n"] + 1, 100000)
+                    if rest["n"] in (ENERGY_LEARN, 200, 2000):
+                        self.dirty = True
+                    continue
+                if rest["n"] < ENERGY_LEARN or not block:
+                    continue
             window = self.levelwin.setdefault((vac, entity), [])
             if window and now - window[-1][0] < LEVEL_SAMPLE_S:
                 continue
-            raised = value >= rest["base"] + max(3.0, rest["base"])
+            raised = value > 0 if switch else value >= rest["base"] + max(3.0, rest["base"])
             window.append((now, raised, block))
             del window[:-1 - int(LEVEL_WINDOW_S / LEVEL_SAMPLE_S)]
             run = self.levelrun.setdefault(vac, {}).setdefault(entity, {})
@@ -1130,6 +1138,11 @@ class Locator:
         # A robot that is not moving trips nothing: motion, a camera's motion event, a radar's moving target or a
         # rise in sound while it sits stopped is a person (or nothing), never the robot.
         moving = st in MOVING_STATES
+        fix = self.xy.get(vac)
+        trail = [p_ for p_ in self.trail.get(vac) or [] if now - p_[0] <= 2 * WINDOW_S]
+        if fix and fix[1] == now:
+            trail.append((now, fix[0], moving))
+        self.trail[vac] = trail
         for ent, room in (rc.get("motion") or {}).items():
             if ent in (rc.get("radars") or {}):
                 continue
@@ -1534,7 +1547,8 @@ class Locator:
                     loc["why"] = "its own position has been in doubt since %s, when it said %s: %s" % (
                         datetime.fromtimestamp(clash["since"]).strftime("%H:%M"), clash["place"], words)
             final_room = loc["room"]
-            loc["explains"] = self.explains(vac, final_room, now) if final_room != "unknown" else {}
+            loc["explains"] = dict(self.view_rows(vac, rc, final_room, now), **self.explains(vac, final_room, now)) \
+                if final_room != "unknown" else {}
             plan = self.plan_position(vac, final_room, now) if final_room != "unknown" else None
             if clash and plan and plan[2] == "room_outlines":
                 plan = None                         # a contradicted position is not drawn
@@ -1617,6 +1631,43 @@ class Locator:
             up, seen = self.habit_at(vac, entity, block)
             if seen >= LEVEL_MIN_SEEN and (up + 1) / (seen + 2) >= 0.5:
                 out.append({"entity": entity, "raised": up, "samples": seen})
+        return out
+
+    def view_rows(self, vac, rc, room, now):
+        """Rows for `explains` from the robot's own POSITION and the record of what it sets off there, whatever room
+        anything is named: a level may name the detector it stands for (`explains`: an entity, with a `kind`), and
+        when that detector rose in the last minute while the moving robot was, within seconds of the rise, in a
+        block where the level (or the detector itself, if it is watched as a level too) has a record of responding
+        to the robot, the robot may account for the rise. `confidence` is the plain share of samples it has read
+        raised there, nothing more. A radar looks through a doorway; the room next door is where this matters."""
+        out = {}
+        if self.doubted(vac):
+            return out
+        trail = [p_ for p_ in self.trail.get(vac) or [] if p_[2]]
+        for level, spec in (rc.get("levels") or {}).items():
+            detector = spec.get("explains") if isinstance(spec, dict) else None
+            if not detector or not trail:
+                continue
+            seen_ = self.g["ha_get"](detector, self.tok)
+            rose = epoch(seen_) if seen_.get("state") == "on" else None
+            if not rose or not 0 <= now - rose <= WINDOW_S:
+                continue
+            at, xy, _ = min(trail, key=lambda p_: abs(p_[0] - rose))
+            if abs(at - rose) > VIEW_POS_S:
+                continue
+            # the level's own record there, or the detector's if it is watched too: whichever has responded more
+            block = (xy[0] // LEVEL_BLOCK, xy[1] // LEVEL_BLOCK)
+            records = [r_ for r_ in (self.habit_at(vac, level, block), self.habit_at(vac, detector, block))
+                       if r_[1] >= LEVEL_MIN_SEEN and r_[0] >= VIEW_MIN_UP]
+            if not records:
+                continue
+            up, seen = max(records, key=lambda r_: r_[0] / r_[1])
+            out[detector] = {
+                "robot": vac, "at": int(rose), "observed_at": int(rose), "valid_until": int(rose + WINDOW_S),
+                "confidence": round((up + 1) / (seen + 2), 2), "confidence_scale": "0..1", "room": room,
+                "kind": spec.get("kind") or "radar", "independent_position": True,
+                "position_source": "native_navigation", "position_at": int(at), "location_source": "position_habit",
+            }
         return out
 
     def publish(self, vac, rc, loc, st, since, now=None):
