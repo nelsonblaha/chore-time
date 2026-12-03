@@ -7772,6 +7772,54 @@ def train_ambient_lease(t, tok, now=None):
             "state": raw.get("state"), "view": view}
 
 
+def own_chore_screen(ip, now=None):
+    """Our ordinary /tv page is loaded on this display and polling right now (its Referer names the page).
+    A paused-reward page or any other /tv variant carries a query and is not this."""
+    seen, referer = GUARD["seen"].get(ip, (0, ""))
+    parsed = urllib.parse.urlsplit(referer or "")
+    current = time.time() if now is None else now
+    return (0 <= current - seen < 15 and parsed.path == "/tv"
+            and all(key == "v" for key in urllib.parse.parse_qs(parsed.query)))
+
+
+def rest_tv(tid, t, tok, why):
+    """Our chore screen is leaving this TV and nobody is watching it. Plain TVs just get the cast stopped.
+    house.json tvs.<id>.rest says where a TV with a noisy home screen goes instead:
+    {"faults": "binary_sensor.x", "cast": "media_player.its_cast", "dashboard": "path", "view": "default"}
+    shows that Home Assistant dashboard while the faults entity is on; otherwise, and with a bare {}, the TV is
+    switched off. A switch-off that does not take leaves our page polling, so the next pass tries again."""
+    rest = t.get("rest")
+    if rest is None:
+        ilog({"src": "tv", "tv": tid, "action": "rest_stop", "why": why})
+        subprocess.run([CATT, "-d", t["ip"], "stop"], timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return "stop"
+    if rest.get("faults") and rest.get("cast") and rest.get("dashboard") \
+            and ha_get(rest["faults"], tok).get("state") == "on" \
+            and ha_call("cast.show_lovelace_view", {"entity_id": rest["cast"], "dashboard_path": rest["dashboard"],
+                                                    "view_path": rest.get("view", "default")}, tok):
+        ilog({"src": "tv", "tv": tid, "action": "rest_dashboard", "why": why, "dashboard": rest["dashboard"]})
+        return "dashboard"
+    ilog({"src": "tv", "tv": tid, "action": "rest_off", "why": why})
+    ha_call("media_player.turn_off", {"entity_id": t["television"]}, tok)
+    return "off"
+
+
+def stop_left_over_chore_screens(tok, now=None):
+    """Chore time is off: no TV keeps our ordinary chore screen. The hand-back when chore time ends only runs
+    once and only in the process that saw it end, so a screen it missed (a restart, a TV that was unreachable
+    just then) is taken down here. At most one stop per TV a minute."""
+    current = time.time() if now is None else now
+    tried = GUARD.setdefault("rest_stop", {})
+    for tid, t in TVS.items():
+        if current - tried.get(tid, 0) < 60 or not own_chore_screen(t["ip"], current):
+            continue
+        if tv_status(t, tok)[0] != "lock":
+            continue
+        tried[tid] = current
+        print("TV guard: chore time is off, taking the chore screen down", tid, flush=True)
+        threading.Thread(target=rest_tv, args=(tid, t, tok, "left_over"), daemon=True).start()
+
+
 def tv_status(t, tok):
     """-> (what, longest_duration_s): what in off|idle|lock|stream|hdmi"""
     players = [ha_get(p, tok) for p in t["players"]]
@@ -7816,10 +7864,15 @@ def tv_status(t, tok):
     if tv["state"] in ("off", "standby", "unavailable", "unknown"):
         return "off", dur
     seen = GUARD["seen"].get(t["ip"])
-    if seen and time.time() - seen[0] < 15 and time.time() - GUARD["last_cast"].get(t["ip"], 0) < 6 * 3600:
-        return "lock", dur
     src = str(tv["attributes"].get("source") or "")
     app = str(tv["attributes"].get("app_name") or "")
+    # Our page polling from this TV is the lock screen: we cast it lately, or (that note is lost on a restart)
+    # the page says so itself and the TV is not on one of its own inputs with the page left behind it.
+    on_input = src.upper().startswith(("HDMI", "COMP")) or src == "TV"
+    if seen and time.time() - seen[0] < 15 and (
+            time.time() - GUARD["last_cast"].get(t["ip"], 0) < 6 * 3600
+            or not on_input and own_chore_screen(t["ip"])):
+        return "lock", dur
     if (app in ("_UNKNOWN_APP", "_NO_APP_RUNNING", "", "SmartCast Home") or "HOME" in app.upper()) \
             and not src.upper().startswith(("HDMI", "COMP")):
         return "idle", dur   # SmartCast home / nothing launched
@@ -8414,11 +8467,14 @@ def watch_tvs():
                             ilog({"src": "hub", "hub": hid, "action": "chore_mode_off_stop"})
                             subprocess.run([CATT, "-d", h["ip"], "stop"], timeout=30,
                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    for t in TVS.values():
+                    for tid, t in TVS.items():
                         if tv_status(t, tok)[0] == "lock":
-                            subprocess.run([CATT, "-d", t["ip"], "stop"], timeout=30,
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            rest_tv(tid, t, tok, "chore_time_ended")
                 was_on = False
+                try:
+                    stop_left_over_chore_screens(tok)
+                except Exception as ex:  # noqa: BLE001
+                    print("left-over chore screen error", ex, flush=True)
                 time.sleep(3)
                 continue
             if not was_on and not dress_on:  # just switched on: let anything already playing finish its episode
@@ -8583,8 +8639,7 @@ def watch_tvs():
                         ilog({"src": "tv", "tv": tid, "action": "screen_timeout"})
                         GUARD.setdefault("standby", {})[tid] = True   # was a KeyError that crashed every guard pass
                         ls.pop(tid, None)
-                        threading.Thread(target=lambda ip=t["ip"]: subprocess.run([CATT, "-d", ip, "stop"], timeout=30,
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), daemon=True).start()
+                        threading.Thread(target=rest_tv, args=(tid, t, tok, "screen_timeout"), daemon=True).start()
                         continue
                 else:
                     ls.pop(tid, None)

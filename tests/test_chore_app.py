@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
@@ -2378,6 +2379,77 @@ class SonyInputs(Case):
         self.app.set('sensor.explicit_display','active',**attrs)
         self.app.set(self.t['remote'],'on',current_activity='com.netflix.ninja')
         self.assertFalse(self.s.external_display_active(self.t,players,'x'))
+
+
+class LeftOverChoreScreen(Case):
+    """A TV that only reports on/off: our own page polling from it is the lock screen, restart or not."""
+
+    def setUp(self):
+        super().setUp()
+        self.t = {"name": "Den TV", "room": "den", "ip": "10.9.9.9", "kind": "plain",
+                  "television": "media_player.den_tv", "players": ["media_player.den_tv"]}
+        self.app.set("media_player.den_tv", "on", source="_UNKNOWN_APP", app_name="_UNKNOWN_APP")
+        tvs = patch.dict(self.s.TVS, {"den": self.t}, clear=True)
+        tvs.start()
+        self.addCleanup(tvs.stop)
+        for key in ("last_cast", "rest_stop"):
+            self.s.GUARD.setdefault(key, {}).pop("10.9.9.9", None)
+            self.s.GUARD[key].pop("den", None)
+        self.addCleanup(lambda: self.s.GUARD["seen"].pop("10.9.9.9", None))
+
+    def polling(self, page="http://chores.example/tv?v=3"):
+        self.s.GUARD["seen"]["10.9.9.9"] = (time.time(), page)
+
+    def stops(self):
+        with patch.object(self.s.subprocess, "run") as run:
+            self.s.stop_left_over_chore_screens("x")
+            deadline = time.time() + 2
+            while not run.called and time.time() < deadline:
+                time.sleep(0.02)
+            return [c.args[0] for c in run.call_args_list]
+
+    def rests(self, why="chore_time_ended"):
+        calls = []
+        with patch.object(self.s.subprocess, "run") as run, \
+                patch.object(self.s, "ha_call", side_effect=lambda svc, data, tok=None: calls.append((svc, data)) or True):
+            result = self.s.rest_tv("den", self.t, "x", why)
+        return result, calls, [c.args[0] for c in run.call_args_list]
+
+    def test_a_plain_tv_just_loses_the_cast(self):
+        self.assertEqual(self.rests(), ("stop", [], [[self.s.CATT, "-d", "10.9.9.9", "stop"]]))
+
+    def test_a_tv_with_a_rest_shows_the_faults_dashboard_or_goes_off_and_never_its_home_screen(self):
+        self.t["rest"] = {"faults": "binary_sensor.den_faults", "cast": "media_player.den_cast",
+                          "dashboard": "den-faults"}
+        self.app.set("binary_sensor.den_faults", "on")
+        self.assertEqual(self.rests(), ("dashboard", [("cast.show_lovelace_view", {
+            "entity_id": "media_player.den_cast", "dashboard_path": "den-faults", "view_path": "default"})], []))
+        self.app.set("binary_sensor.den_faults", "off")
+        self.assertEqual(self.rests(), ("off", [("media_player.turn_off", {"entity_id": "media_player.den_tv"})], []))
+        self.t["rest"] = {}
+        self.assertEqual(self.rests()[0], "off")
+
+    def test_our_page_is_the_lock_even_after_a_restart_forgot_the_cast(self):
+        self.polling()
+        self.assertEqual(self.s.tv_status(self.t, "x")[0], "lock")
+        self.app.set("media_player.den_tv", "on", source="HDMI-1", app_name="_UNKNOWN_APP")
+        self.assertEqual(self.s.tv_status(self.t, "x")[0], "hdmi")   # the page left behind an input is not the lock
+        self.s.GUARD["last_cast"]["10.9.9.9"] = time.time()
+        self.assertEqual(self.s.tv_status(self.t, "x")[0], "lock")   # unless we cast it just now
+
+    def test_a_tv_that_is_not_showing_our_page_is_left_alone(self):
+        self.assertEqual(self.s.tv_status(self.t, "x")[0], "idle")
+        self.assertEqual(self.stops(), [])
+        self.polling("http://chores.example/tv?paused_reward=1&room=den")
+        self.assertEqual(self.stops(), [])   # a paused reward keeps its own page
+
+    def test_chore_time_off_takes_the_left_over_screen_down_once_a_minute(self):
+        self.polling()
+        self.assertEqual(self.stops(), [[self.s.CATT, "-d", "10.9.9.9", "stop"]])
+        self.polling()
+        self.assertEqual(self.stops(), [])
+        self.s.GUARD["rest_stop"]["den"] = time.time() - 61
+        self.assertEqual(len(self.stops()), 1)
 
 
 class TrainAmbientHandoff(Case):
