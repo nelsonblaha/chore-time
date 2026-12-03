@@ -2847,6 +2847,26 @@ class OnlyKnownCallers(Case):
         self.s.HOUSE["access"] = {"mode": "open"}
         self.assertEqual(self.app.post_from("127.0.0.6", "/api/adjust", self.give)[0], 200)
 
+    def test_a_program_on_this_machine_signs_its_own_name_not_a_grown_ups(self):
+        give = dict(self.give, by="agent:helper")
+        code, done = self.app.post("/api/adjust", give)
+        self.assertEqual((code, done["event"]["by"]), (200, "agent:helper"))
+        code, made = self.app.post("/api/chore", {"by": "agent:helper", "chore": {"name": "Feed the fish", "icon": "1f41f", "points": 1}})
+        self.assertEqual(code, 200, made)
+        report = self.app.post("/api/report", {"kid": "ava", "chore": "kitchen", "feeling": "ok"})[1]["event"]
+        self.assertEqual(self.app.post("/api/inspect", {"ref": report["id"], "by": "agent:helper", "ok": True, "points": 2})[0], 200)
+        state = self.app.state()                                   # the pages still get a whole state
+        self.assertIn("agent:helper", {row.get("by") for row in state["history"]})
+        self.assertNotIn("agent:helper", {x["id"] for x in state["config"]["inspectors"]})
+        before = self.stars()
+        self.its_me(self.HUB)
+        for refused in (self.app.post_from(self.HUB, "/api/adjust", give),              # not from a screen
+                        self.app.post_from(self.STRANGER, "/api/adjust", give),
+                        self.app.post("/api/adjust", give, {"X-HA-User": "jordan-ha"}),    # not through the dashboard
+                        self.app.post("/api/adjust", dict(give, by="agent:"))):
+            self.assertIn(refused[0], (400, 403))
+        self.assertEqual(self.stars(), before)
+
     def test_a_restarting_home_assistant_does_not_replay_the_last_action(self):
         step = self.s.relay_step
         self.assertEqual(step(None, "A"), (False, "A"))                # what was there when we started

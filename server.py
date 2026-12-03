@@ -5192,6 +5192,12 @@ class H(BaseHTTPRequestHandler):
         chores = {x["id"]: x for x in c["chores"]}
         rewards = {x["id"]: x for x in c["rewards"]}
         insp = {x["id"] for x in c["inspectors"]}
+        # A program on this machine acting by itself signs its own name ("agent:<name>"), never a grown-up's:
+        # the record should say who did it. Only from this machine, and never through the dashboard relay.
+        agent_ = b.get("by") if isinstance(b, dict) else None
+        if isinstance(agent_, str) and re.fullmatch(r"agent:[a-z][a-z0-9_-]{0,23}", agent_) \
+                and self.client_address[0] in LOCAL_PEERS and self.headers.get("X-HA-User") is None:
+            insp = insp | {agent_}
         p = self.path
         st = derive()
         allowed_kids = (HA.get("user_kids") or {}).get(self.headers.get("X-HA-User") or "")
