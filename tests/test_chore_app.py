@@ -2918,6 +2918,34 @@ class Vacuum(unittest.TestCase):
         self.assertEqual(p.fold_route(["Hall", "Kitchen"], "done", "auto", self.now[0])["crossed"], ["Entry"])
         self.assertEqual(p.D["routes"]["Hall"]["runs"], 2)      # two rooms sent together teach neither
 
+    def test_a_robot_sent_home_that_does_not_dock_is_reported(self):
+        va, p = self.va, self.p
+        self.addCleanup(setattr, va, "LOCATOR_SENSOR", va.LOCATOR_SENSOR)
+        va.LOCATOR_SENSOR = "sensor.robot_room_live"
+        p.D.update(phase="docking", groups=[{"mode": "vacuum", "rooms": ["Kitchen"]}], gi=0, run_started=self.now[0] - 900)
+        self.S(va.VAC, "returning")
+        for _ in range(30):                                     # five minutes: still on its way, nothing to say
+            self.tick(10)
+        self.assertNotIn("not_home_logged", p.D)
+        for _ in range(31):
+            self.S("sensor.robot_room_live", "Living Room", source="position", confidence=0.6,
+                   observed_at=self.now[0], expires_at=self.now[0] + 60)
+            self.tick(10)
+        self.assertEqual(p.D["last_event"]["action"], "not_home")
+        self.assertEqual((p.D["last_event"]["minutes"], p.D["last_event"]["robot"]), (10, "returning"))
+        self.assertIn("in Living Room", p.D["last_event"]["believed"])
+        shown = [a[2] for a in self.posts if a[0] == va.PUBLISH][-1]
+        self.assertIn("sent home 10 min ago and still not on its dock (the robot says it is returning): it is in Living "
+                      "Room", shown["why"])
+        self.S(va.VAC, "docked")
+        self.tick(10)
+        p.D.update(phase="docking")
+        self.S(va.VAC, "returning")
+        self.now[0] += 3600                                     # another trip home, an hour later: its own clock
+        self.tick(10)
+        self.assertNotIn("not_home_logged", p.D)
+        self.assertGreater(p.D["home_sent"], self.now[0] - 60)
+
     def test_a_fault_sentence_names_the_room_the_locator_believes(self):
         va = self.va
         self.addCleanup(setattr, va, "LOCATOR_SENSOR", va.LOCATOR_SENSOR)

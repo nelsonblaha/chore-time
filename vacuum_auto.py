@@ -84,6 +84,7 @@ GUESTS = {}      # segment -> a "guest staying here" switch: skip that room whil
 UNTIDY_BLOCKS = False   # a vacuum-unsafe tidy_space is never entered until explicitly made vacuum-ready
 ROUTE_LEARN_MIN = 3     # runs to one room before the rooms the robot was seen to cross on them are acted on
 ROUTE_FRESH_S = 30      # a drawn position older than this is not part of the trail
+NOT_HOME_S = 600        # sent home this long ago and still not docked: say so, with where it is believed to be
 ROUTE_DWELL_S = 15      # a room counts as crossed once the robot was drawn in it twice, or this long, in one run
 ROOM_LEVEL_REQUESTS = False   # True: a Clean-when-vacant request may start with people elsewhere on the floor
 FULL_POWER_VACANCY = None
@@ -2897,6 +2898,21 @@ class Pilot:
                 if now - D["docking_since"] > 120:
                     D["docking_since"] = 0
                     self.finish("docked", now)
+            if D.get("phase") == "docking" and vs != "docked":
+                # Sent home is not home: a robot that cannot find or mount its dock drives about the house for as
+                # long as its battery lasts, and nothing else here would ever say so.
+                if now - D.get("home_seen", 0) > 60:           # a new trip home, not the last one's clock
+                    D["home_sent"] = now
+                    D.pop("not_home_logged", None)
+                D["home_seen"] = now
+                late = now - D["home_sent"]
+                if late >= NOT_HOME_S:
+                    believed = self.believed_room()
+                    info["why"] = "sent home %d min ago and still not on its dock (the robot says it is %s)%s" % (
+                        late // 60, vs, ": it is " + believed if believed else "")
+                    if not D.get("not_home_logged"):
+                        D["not_home_logged"] = True
+                        self.log("not_home", minutes=int(late // 60), robot=vs, believed=believed)
         if "why" not in info:
             info["why"] = self.doing(D, vs) if ph != "idle" or vs not in ("cleaning", "returning", "paused") else self.by_hand(vs, room)
         info.update(self.robot_now(vs))
