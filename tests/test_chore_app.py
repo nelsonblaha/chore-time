@@ -3072,6 +3072,55 @@ class Vacuum(unittest.TestCase):
         self.assertIn("script.vacuum_clean_rooms", calls)
         self.assertEqual(self.p.D["run_kind"], "request")
 
+    def test_the_robots_own_radar_shadow_does_not_pause_its_run(self):
+        va, p = self.va, self.p
+        tracker = "sensor.downstairs_people"
+        specs = {seg: {"complete": True, "rooms": [seg.lower().replace(" ", "_")], "passages": []} for seg in va.SEGMENTS}
+        first, second = va.SEGMENTS[0], va.SEGMENTS[1]
+        a, b = specs[first]["rooms"][0], specs[second]["rooms"][0]
+        specs[first]["passages"] = [{"room": b, "openings": [{"contact": None}]}]
+        specs[second]["passages"] = [{"room": a, "openings": [{"contact": None}]}]
+        radar = "binary_sensor.radar_presence"
+        self.addCleanup(setattr, va, "SENSORS", va.SENSORS)
+        self.addCleanup(setattr, va, "ENTRY_DOORS", va.ENTRY_DOORS)
+        va.SENSORS = {radar: second, "binary_sensor.pir": second}
+        va.ENTRY_DOORS = {"binary_sensor.door"}
+        va.OCC = {"sensor": tracker, "floor": "downstairs", "request_clearance": specs,
+                  "robot_shadow": {"names": ["Unknown person"], "seen_by": [radar]}}
+        self.assertEqual(set(p.route_graph()[first]), {second})
+        p.D.update(phase="running", run_started=self.now[0] - 600, cur=first)
+
+        def track(people, age=30):
+            self.S(tracker, "ok", valid_until=self.now[0] + 90, roster_complete=True,
+                   floors={"downstairs": {"state": "occupied", "rooms": [b]}},
+                   rooms={b: {"state": "still", "people": people, "since": self.now[0] - age}})
+        self.S(radar, "on")
+        self.S("binary_sensor.pir", "off", ago=3600)
+        self.S("binary_sensor.door", "off", ago=3600)
+        track(["Unknown person"])
+        self.assertIsNone(p.occ_presence(starting=False)[0])              # next door to the robot, seen by the radar only
+        self.assertEqual((p.D["last_event"]["action"], p.D["last_event"]["room"]), ("robot_shadow", b))
+        self.assertEqual(p.occ_presence(starting=True)[0], b + " still")  # but never a reason to START a run
+        track(["Jordan"])
+        self.assertEqual(p.occ_presence(starting=False)[0], b + " still")  # a named person is a person
+        track(["Unknown person"], age=900)
+        self.assertEqual(p.occ_presence(starting=False)[0], b + " still")  # there since before the run began
+        track(["Unknown person"])
+        self.S("binary_sensor.pir", "off", ago=10)
+        self.assertEqual(p.occ_presence(starting=False)[0], b + " still")  # a people-only sensor stirred since
+        self.S("binary_sensor.pir", "off", ago=3600)
+        self.S("binary_sensor.door", "on", ago=3600)
+        self.assertEqual(p.occ_presence(starting=False)[0], b + " still")  # a door stands open
+        self.S("binary_sensor.door", "unavailable", ago=3600)
+        self.assertEqual(p.occ_presence(starting=False)[0], b + " still")  # unknown counts as a person
+        self.S("binary_sensor.door", "off", ago=3600)
+        p.D.update(cur=va.SEGMENTS[2], prev=None)
+        if second not in (p.route_graph().get(va.SEGMENTS[2]) or {}):
+            self.assertEqual(p.occ_presence(starting=False)[0], b + " still")  # the robot is nowhere near that room
+        va.OCC = dict(va.OCC, robot_shadow={})
+        p.D.update(cur=first)
+        self.assertEqual(p.occ_presence(starting=False)[0], b + " still")  # and off unless configured
+
     def test_vacuum_rooms_before_mop_rooms_and_suction_by_who_is_home(self):
         self.tick()
         g = self.p.D["groups"]

@@ -390,12 +390,46 @@ class Pilot:
             st = info.get("state")
             if st == "clear" or (st == "uncertain" and not starting):
                 continue
+            if not starting and self.robot_shadow(r, info):
+                continue
             seal = (OCC.get("seal") or {}).get(r) or {}
             if seal.get("doors") and all(self.get(d).get("state") == "off" for d in seal["doors"]):
                 sealed.add(r)
                 continue
             return "%s %s" % (r, st or "unknown"), sealed
         return None, sealed
+
+    def robot_shadow(self, room, info):
+        """During a run: is the "person" the tracker has just put in this room the robot itself? Some presence
+        radars report a robot working in front of them as a target, the tracker opens an unnamed track there, and the
+        run was then paused, and ended, by the robot's own shadow. Opt-in, occupancy.robot_shadow =
+        {"names": [the tracker's names for an unidentified track], "seen_by": [the sensors known to see the robot]}.
+        It is the robot only when ALL of this holds: nobody in the room has a real name; the track began during this
+        run; the robot is in that room's segment or the one next to it; and nothing that sees only people has
+        stirred anywhere on the floor since a minute before it began: every other person sensor reads off and has
+        not changed, every entry door is shut and has not moved. Anything unknown or unavailable counts as a person."""
+        cfg = OCC.get("robot_shadow") or {}
+        names, since, people = cfg.get("names") or [], info.get("since"), info.get("people") or []
+        if not names or not people or any(p not in names for p in people) \
+                or type(since) not in (int, float) or since < (self.D.get("run_started") or 0):
+            return False
+        specs, graph = self.request_clearance_specs() or {}, self.route_graph()
+        segment = next((seg for seg, spec in specs.items()
+                        if isinstance(spec, dict) and room in (spec.get("rooms") or [])), None)
+        robot = self.robot_rooms(time.time())
+        if not segment or not graph or not robot \
+                or not any(at == segment or segment in (graph.get(at) or {}) for at in robot):
+            return False
+        for entity in sorted(set(SENSORS) | set(ENTRY_DOORS)):
+            if entity in (cfg.get("seen_by") or []):
+                continue
+            state = self.get(entity)
+            if state.get("state") != "off" or not epoch(state) or epoch(state) >= since - 60:
+                return False
+        if room not in self.D.setdefault("shadows", []):
+            self.D["shadows"].append(room)
+            self.log("robot_shadow", room=room, people=people, robot_in=sorted(robot))
+        return True
 
     def sealed_segments(self):
         _, sealed = self.occ_presence() if OCC else (None, set())
@@ -2157,6 +2191,7 @@ class Pilot:
                     if status[group["rooms"][0]].get("full_power_only"):
                         group["full_power_only"] = True
         self.D.pop("launched", None)
+        self.D.pop("shadows", None)
         self.D.update(phase="running", groups=groups, gi=0, run_started=now, paused_at=0, pauses=[], trouble=None,
                       clean_first=0, clean_last=0, saw_clean=False, docked_since=0, docking_since=0,
                       resume_fallback=False, explore=explore, run_kind=run_kind, applied={}, dispatched=None,
