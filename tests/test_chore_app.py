@@ -2943,6 +2943,57 @@ class Vacuum(unittest.TestCase):
         self.assertEqual((p.D["routes"]["Hall"]["runs"], p.D["routes"]["Hall"]["crossed"].get("Entry")), (3, 1))
         self.assertNotIn("launched", p.D)
 
+    def test_a_robot_that_lingers_in_a_held_room_it_was_not_sent_to_is_sent_home(self):
+        va, p = self.va, self.p
+        held = {"Living Room": "Living Room: vacuum unsafe"}
+        p.room_holds = lambda rooms, explicit, explore=False: {} if explicit else {r: held[r] for r in rooms if r in held}
+        go = lambda room, secs=20: (p.D.update(cur=room), self.now.__setitem__(0, self.now[0] + secs), p.stray(self.now[0]))[-1]
+        p.D.update(phase="running", run_kind="auto", run_started=self.now[0], launched=["Hall"], gi=0,
+                   groups=[{"mode": "vacuum", "rooms": ["Hall"]}])
+        self.assertIsNone(go("Hall"))
+        for _ in range(8):                                       # 160 s next door: could still be a wide turn
+            self.assertIsNone(go("Living Room"))
+        self.assertIsNone(go("Hall"))                            # back on its own ground: that excursion is over
+        self.assertNotIn("stray", p.D)
+        for _ in range(8):
+            self.assertIsNone(go("Kitchen"))                     # a room that is not held costs nothing
+        for _ in range(8):
+            self.assertIsNone(go("Living Room"))
+        self.assertEqual(go("Living Room"), "strayed: sent to Hall, the robot spent 5 min in Living Room (vacuum unsafe)")
+        self.assertEqual((p.D["last_event"]["action"], p.D["last_event"]["excursion_s"], p.D["last_event"]["run_s"]),
+                         ("stray", 180, 340))
+        self.assertEqual(p.D["routes"]["Hall"]["strayed"], {"Living Room": 1})
+        # in and out all run long never makes one long excursion, but the run's total does it
+        p.D.update(launched=["Hall"], routes={})
+        for key in ("stray", "stray_total", "stray_seen"):
+            p.D.pop(key, None)
+        got = None
+        for _ in range(9):
+            for room in ("Living Room", "Living Room", "Living Room", "Hall"):
+                got = got or go(room)
+        self.assertIn("the robot spent 8 min in Living Room", got)
+        # a person's clean-now of the Hall is their word: an untidy room next door does not end it
+        p.D.update(run_kind="manual", stray_total=0)
+        p.D.pop("stray", None)
+        for _ in range(12):
+            self.assertIsNone(go("Living Room"))
+        # sent home for it, the run ends in those words, backs off, and that room now holds the Hall while it is held
+        p.D.update(phase="docking", run_kind="auto", home_why=got, launched=["Hall"], fail_streak=0)
+        self.S(va.VAC, "docked")
+        self.S(va.IN_CLEAN, "off")
+        self.tick(10)
+        self.assertEqual((p.D["phase"], p.D["runs"][-1]["why"]), ("idle", got))
+        self.assertEqual(p.D["fail_streak"], 1)
+        self.assertGreater(p.D["backoff_until"], self.now[0] + 3600)
+        rows = {"Hall": {"eligible": True}}
+        p.learned_route_blocks(rows, {"Living Room": {"kinds": ["untidy"], "spaces": []}})
+        self.assertEqual((rows["Hall"]["blocked_by"], rows["Hall"]["why"]),
+                         ("Living Room", "sent to this room the robot strayed into Living Room for minutes (1 run ended "
+                                         "for it), and Living Room is vacuum unsafe"))
+        rows = {"Hall": {"eligible": True}}
+        p.learned_route_blocks(rows, {})                         # Living Room tidy again: the Hall is free
+        self.assertTrue(rows["Hall"]["eligible"])
+
     def test_a_robot_sent_home_that_does_not_dock_is_reported(self):
         va, p = self.va, self.p
         self.addCleanup(setattr, va, "LOCATOR_SENSOR", va.LOCATOR_SENSOR)

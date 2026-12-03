@@ -84,6 +84,8 @@ GUESTS = {}      # segment -> a "guest staying here" switch: skip that room whil
 UNTIDY_BLOCKS = False   # a vacuum-unsafe tidy_space is never entered until explicitly made vacuum-ready
 ROUTE_LEARN_MIN = 3     # runs to one room before the rooms the robot was seen to cross on them are acted on
 ROUTE_FRESH_S = 30      # a drawn position older than this is not part of the trail
+STRAY_S = 180           # this long, in one excursion from the rooms it was sent to, in rooms that are held: sent home
+STRAY_TOTAL_S = 480     # ... or this long in held rooms over the whole run, however often it went back in between
 NOT_HOME_S = 600        # sent home this long ago and still not docked: say so, with where it is believed to be
 ROUTE_DWELL_S = 15      # a room counts as crossed once the robot was drawn in it twice, or this long, in one run
 ROOM_LEVEL_REQUESTS = False   # True: a Clean-when-vacant request may start with people elsewhere on the floor
@@ -2194,6 +2196,8 @@ class Pilot:
                         group["full_power_only"] = True
         self.D.pop("launched", None)
         self.D.pop("shadows", None)
+        for key in ("stray", "stray_total", "stray_seen", "home_why"):
+            self.D.pop(key, None)
         self.D.update(phase="running", groups=groups, gi=0, run_started=now, paused_at=0, pauses=[], trouble=None,
                       clean_first=0, clean_last=0, saw_clean=False, docked_since=0, docking_since=0,
                       resume_fallback=False, explore=explore, run_kind=run_kind, applied={}, dispatched=None,
@@ -2285,6 +2289,41 @@ class Pilot:
         self.log("manual_retry", request_id=request_id, rooms=item.get("rooms"), attempts=item["attempts"],
                  next_attempt=item["next_attempt"], why=why)
 
+    def stray(self, now):
+        """A robot sent to one room does not always stay in it: its own map may run that room on into the next, or it
+        simply wanders, brush on, through rooms that are held because they are not safe to vacuum. By the robot's OWN
+        room name (its map's word for where it is, the same names the rooms are sent by): time spent in a held room
+        that it was not sent to is counted, per excursion from its rooms and over the whole run, and past either
+        limit the run is over. A room that is not held costs nothing; an explicit clean-now ignores untidy rooms as
+        it always does. -> why it is being sent home, or None"""
+        D = self.D
+        last, D["stray_seen"] = D.get("stray_seen"), now
+        targets = D.get("launched") or []
+        group = (D.get("groups") or [{}])[D.get("gi", 0)] if D.get("groups") else {}
+        own = D.get("cur")
+        if not targets or group.get("mode") == "whole_floor" or own in targets:
+            D.pop("stray", None)                     # home ground: the excursion, if there was one, is over
+            return None
+        if not own or own not in SEGMENTS:
+            return None
+        held = self.room_holds([own], D.get("run_kind") == "manual", explore=bool(D.get("explore"))).get(own)
+        if not held:
+            return None
+        spent = min(now - last, 30) if last else 0
+        out = D.setdefault("stray", {"since": now, "s": 0})
+        out["s"], out["room"] = out["s"] + spent, own
+        D["stray_total"] = D.get("stray_total", 0) + spent
+        if out["s"] < STRAY_S and D["stray_total"] < STRAY_TOTAL_S:
+            return None
+        why = "strayed: sent to %s, the robot spent %d min in %s (%s)" % (
+            ", ".join(targets), max(out["s"], D["stray_total"]) // 60, own, held.split(": ", 1)[-1])
+        if len(targets) == 1:
+            learned = D.setdefault("routes", {}).setdefault(targets[0], {"runs": 0, "crossed": {}})
+            learned.setdefault("strayed", {})[own] = learned.get("strayed", {}).get(own, 0) + 1
+        self.log("stray", targets=list(targets), room=own, excursion_s=int(out["s"]), run_s=int(D["stray_total"]),
+                 held=held)
+        return why
+
     def note_route(self, now):
         """During a run, keep the trail of rooms the floor drawing puts the robot in (the locator's plan_room, from
         the robot's own position through the room-outline fit): the way it really goes, not the way a graph of doors
@@ -2337,13 +2376,28 @@ class Pilot:
 
     def learned_route_blocks(self, out, barriers):
         """Hold a room when the robot has been SEEN to cross a held room on at least half of its runs there (three
-        runs or more). This only ever adds a hold: the passage graph already holds a room when any possible way to it
+        runs or more), or when a run to it had to be ended because the robot lingered in a held room (stray: once). This only ever adds a hold: the passage graph already holds a room when any possible way to it
         crosses a held room, and what was seen covers the ways the graph does not know."""
         words = {"untidy": "is vacuum unsafe", "guest": "has a guest staying there",
                  "sleep": "is protected for sleep", "chore": "has a kid's job in progress or waiting for a check"}
         for seg, row in out.items():
             learned = (self.D.get("routes") or {}).get(seg)
-            if not learned or learned.get("runs", 0) < ROUTE_LEARN_MIN or row.get("blocked"):
+            if not learned or row.get("blocked"):
+                continue
+            # a run that had to be ended because the robot lingered in a held room is not a passing glimpse: once is
+            # enough, for as long as that room is held
+            lingered = next((other for other in sorted(learned.get("strayed") or {}) if other in barriers), None)
+            if lingered:
+                kind = barriers[lingered]["kinds"][0]
+                row.update(eligible=False, blocked=True, block_kind="transit", blocked_by=lingered,
+                           transit_root=lingered, transit_block_kind=kind, learned_route=True,
+                           why="sent to this room the robot strayed into %s for minutes (%d run%s ended for it), "
+                               "and %s %s" % (lingered, learned["strayed"][lingered],
+                                              "" if learned["strayed"][lingered] == 1 else "s", lingered,
+                                              words.get(kind, "is blocked")))
+                row.pop("explore", None)
+                continue
+            if learned.get("runs", 0) < ROUTE_LEARN_MIN:
                 continue
             for other, n in sorted((learned.get("crossed") or {}).items(), key=lambda kv: (-kv[1], kv[0])):
                 if other == seg or n * 2 < learned["runs"] or other not in barriers:
@@ -2373,6 +2427,9 @@ class Pilot:
                     self.log("failed_start", span=span, streak=n, map_other=other)
             elif run_kind != "manual":
                 D.update(fail_streak=0, backoff_until=0)
+        elif why.startswith("strayed") and run_kind != "manual" and BACKOFF:
+            n = D.get("fail_streak", 0) + 1     # not straight back out to do the same again
+            D.update(fail_streak=n, backoff_until=now + BACKOFF_S[min(n, len(BACKOFF_S)) - 1], failed_at=now)
         groups = D.get("groups") or []
         run_rooms = list(dict.fromkeys(r for g in groups for r in (g.get("rooms") or [])))
         # the route record is about the rooms the robot was really sent to: a run that ended before its second room
@@ -2796,6 +2853,10 @@ class Pilot:
                         D["fan"] = t
                         D.setdefault("applied", {})["fan"] = t
                         self.log("fan", fan=t)
+                strayed = self.stray(now) if D["phase"] == "running" else None
+                if strayed:
+                    self.call("vacuum.return_to_base", {"entity_id": VAC})
+                    D.update(phase="docking", home_why=strayed, docking_since=0)
             left = self.leftover(vs, incl, now)
             done = D.get("saw_clean") and vs == "docked" and (incl != "on" or left)
             if done and left:
@@ -2942,12 +3003,12 @@ class Pilot:
                     self.log("resume_failed")
         elif ph == "docking":
             if vs == "docked" and (incl != "on" or self.leftover(vs, incl, now)):
-                self.finish("docked: person stayed " + FLOOR, now)
+                self.finish(D.pop("home_why", None) or "docked: person stayed " + FLOOR, now)
             elif vs == "docked":
                 D["docking_since"] = D.get("docking_since") or now
                 if now - D["docking_since"] > 120:
                     D["docking_since"] = 0
-                    self.finish("docked", now)
+                    self.finish(D.pop("home_why", None) or "docked", now)
             if D.get("phase") == "docking" and vs != "docked":
                 # Sent home is not home: a robot that cannot find or mount its dock drives about the house for as
                 # long as its battery lasts, and nothing else here would ever say so.
