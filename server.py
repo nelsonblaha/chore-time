@@ -5824,6 +5824,14 @@ class H(BaseHTTPRequestHandler):
                 and not (chores.get(b.get("chore") or (st["paused"].get(b.get("kid")) or {}).get("chore")) or {}).get("bedtime_ok"):
             # after bedtime only the configured evening routine; jobs and rewards wait for morning (6 AM)
             return self.send(409, {"error": "bedtime"})
+        if p == "/api/report" and st["bedtime"]["on"] and (chores.get(b.get("chore")) or {}).get("bedtime_ok"):
+            # The bedtime screen shows every kid on a shared Hub with no profile open, so a sibling could answer
+            # for someone else. A kid who has a PIN proves it there before their routine is turned in.
+            shown_on_ = display_for_ip(display_ip_) or {}
+            owner_ = next((k_ for k_ in c["kids"] if k_["id"] == b.get("kid")), {})
+            if shown_on_.get("kind") == "hub" and owner_.get("pin_hash") \
+                    and not valid_kid_session(b.get("kid_session"), b.get("kid"), display_ip_):
+                return self.send(403, {"error": "Enter your PIN first.", "pin_required": True})
         if p in ("/api/start", "/api/report", "/api/spend", "/api/claim", "/api/team", "/api/resume") and b.get("chore") != "get_dressed" \
                 and (st.get("dress") or {}).get("on") and (st["dress"]["kids"].get(b.get("kid")) or "ready") != "ready":
             return self.send(409, {"error": "Put on your clothes first!"})

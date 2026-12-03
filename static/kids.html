@@ -515,12 +515,20 @@ function drawBed(){var B=S.bedtime||{},el=$("bed");if(!B.on){if(el.style.display
   h+='<div id="bedadult" style="position:absolute;top:2vh;right:2vw;font-size:3vh;font-weight:900;background:rgba(255,255,255,.15);border-radius:2vh;padding:1vh 1.5vw">'+E("1f9d1")+' Grown-up</div>';
   el.innerHTML=h;el.style.display="flex";
   $("bedadult").onclick=function(){el.style.display="none";adultRequest()};
+  /* Every kid's tile is on this shared screen with no profile open, so a kid with a PIN enters it before
+     their routine can be turned in. The PIN pad sits above the bedtime screen and is asked for every time. */
   document.querySelectorAll("[data-bk]").forEach(function(n){n.onclick=function(){var k=n.dataset.bk,bt=bts.find(function(c){return due(k,c)&&!waiting(k,c)});if(!bt)return;L("bed_routine",{kid:k,chore:bt.id});
+    var who=S.config.kids.find(function(x){return x.id===k});
+    if(who&&who.pin_required&&!HA_MODE){$("m").style.zIndex="62";pinPad(who,who.name+"'s PIN","Only "+who.name+" can say this is done",function(pin,fail){
+        busy=true;api("/api/kid_unlock",{kid:k,pin:pin}).then(function(r){busy=false;L("kid_pin",{to:k,ok:!!r.ok,bed:true});if(!r.ok){fail(r.error);return}
+          if(r.kid_session)KID_TOKEN[k]=r.kid_session;closeModal();ask()}).catch(function(){busy=false;fail("Try again.")})},function(){forgotPin(k)});return}
+    ask();
+    function ask(){
     var bm=document.createElement("div");bm.style.cssText="position:fixed;inset:0;z-index:61;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center";
     bm.innerHTML='<div style="background:#fff;color:#222;border-radius:4vh;padding:4vh 5vw;text-align:center"><div style="font-size:12vh">'+E(bt.icon)+'</div><div style="font-size:5vh;font-weight:900">'+(((bt.desc_for||{})[k])||bt.desc||("Did you finish "+bt.name.toLowerCase()+"?"))+'</div>'+
       '<div style="display:flex;gap:3vw;justify-content:center;margin-top:3vh"><div id="bty" style="font-size:5vh;font-weight:900;background:#c8e6c9;border-radius:3vh;padding:1vh 3vw">'+E("2705")+' Yes</div><div id="btn_" style="font-size:5vh;font-weight:900;background:#ffcdd2;border-radius:3vh;padding:1vh 3vw">'+E("274c")+' Not yet</div></div></div>';
     document.body.appendChild(bm);bm.querySelector("#btn_").onclick=function(){bm.remove()};
-    bm.querySelector("#bty").onclick=function(){api("/api/report",{kid:k,chore:bt.id,feeling:"ok"}).then(function(r){L("bed_routine_done",{kid:k,chore:bt.id,ok:r.ok});if(r.ok)S=r.state;bm.remove();drawBed()})}}})}
+    bm.querySelector("#bty").onclick=function(){api("/api/report",{kid:k,chore:bt.id,feeling:"ok",kid_session:KID_TOKEN[k]}).then(function(r){L("bed_routine_done",{kid:k,chore:bt.id,ok:r.ok});if(r.ok)S=r.state;bm.remove();drawBed()})}}}})}
 function render(){
   if(!S)return;
   if(S.music_interruption&&location.pathname!=="/music-block"){location.replace("/music-block?back="+encodeURIComponent(location.pathname+location.search));return}
@@ -1747,7 +1755,7 @@ function addOk(after){ // every message waits for a tap: kids read slowly
   $("mbox").insertAdjacentHTML("beforeend",'<div class="faces" style="margin-top:14px"><div class="btn yes" id="okbtn" style="font-size:44px;font-weight:900;padding:10px 44px">OK</div></div>');
   $("okbtn").onclick=function(e){e.stopPropagation();closeModal();if(after)after()}}
 function modal(h){$("mbox").innerHTML='<div class="mx" id="mx" aria-label="Close">&times;</div>'+h;$("mx").onclick=function(e){e.stopPropagation();closeModal()};$("m").classList.add("on");poke()}
-function closeModal(){L("close_modal");inspModalRef=null;(S&&S.config?S.config.chores:[]).forEach(function(c){delete c._note});$("m").classList.remove("on")}
+function closeModal(){L("close_modal");inspModalRef=null;$("m").style.zIndex="";(S&&S.config?S.config.chores:[]).forEach(function(c){delete c._note});$("m").classList.remove("on")}
 function goHome(why){if(LOCKED){$("awards").classList.remove("on");closeModal();render();return}   // a locked (one-child) screen never leaves that child
   L("go_home",{why:typeof why==="string"?why:"tap"});MENU=false;DETAIL=null;$("kmenu").classList.remove("on");$("awards").classList.remove("on");$("calendar").classList.remove("on");$("detail").classList.remove("on");$("packing").classList.remove("on");if(kid)setSeen(kid,S?S.now:0);kid=null;closeModal();$("kid").classList.remove("on");$("pick").classList.add("on");render();hubHeartbeat()}
 $("home").onclick=goHome;

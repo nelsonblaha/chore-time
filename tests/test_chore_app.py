@@ -1208,6 +1208,27 @@ class HubChildSessions(Case):
         })
         self.s.queue_hub_child_state_push = lambda: None
 
+    def test_bedtime_routine_on_a_shared_hub_needs_the_kids_own_pin(self):
+        self.assertEqual(self.app.post("/api/bedtime", {"by": "jordan", "on": True})[0], 200)
+        report = {"kid": "ava", "chore": "brush_teeth", "feeling": "ok"}
+        # A sibling at the bedtime screen cannot answer for a kid who has a PIN.
+        code, refused = self.app.post_from(self.HUB_ONE, "/api/report", report)
+        self.assertEqual((code, refused.get("pin_required")), (403, True), refused)
+        # Somebody else's unlocked profile, or this kid's unlock on the other Hub, is not her PIN here.
+        other = self.app.post_from(self.HUB_ONE, "/api/kid_unlock", {"kid": "max"})[1]["kid_session"]
+        elsewhere = self.app.post_from(self.HUB_TWO, "/api/kid_unlock", {"kid": "ava", "pin": "1234"})[1]["kid_session"]
+        for token in (other, elsewhere, "made-up"):
+            self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/report", dict(report, kid_session=token))[0], 403)
+        self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/kid_unlock", {"kid": "ava", "pin": "0000"})[0], 403)
+        self.assertEqual([e for e in self.s.read_events() if e["type"] == "report"], [])
+        token = self.app.post_from(self.HUB_ONE, "/api/kid_unlock", {"kid": "ava", "pin": "1234"})[1]["kid_session"]
+        code, done = self.app.post_from(self.HUB_ONE, "/api/report", dict(report, kid_session=token))
+        self.assertEqual((code, done["event"]["kid"]), (200, "ava"), done)
+        self.assertNotIn("kid_session", done["event"])      # the credential is never written to the ledger
+        # A kid without a PIN keeps the one-tap routine.
+        code, done = self.app.post_from(self.HUB_ONE, "/api/report", dict(report, kid="max"))
+        self.assertEqual((code, done["event"]["kid"]), (200, "max"), done)
+
     def test_only_each_physical_hubs_live_child_credential_sets_its_foreground_name(self):
         self.assertEqual(self.app.post("/api/hub_heartbeat", {"kid": "ava", "kid_session": "fake"})[0], 403)
         self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/hub_heartbeat", {"kid": None})[0], 200)
