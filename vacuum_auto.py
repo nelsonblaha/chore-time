@@ -82,6 +82,9 @@ TV_IDS = None    # TVs that count as "someone here" (None = every TV; [] = none,
 SLEEP_PROTECTION = {}
 GUESTS = {}      # segment -> a "guest staying here" switch: skip that room while it's on
 UNTIDY_BLOCKS = False   # a vacuum-unsafe tidy_space is never entered until explicitly made vacuum-ready
+ROUTE_LEARN_MIN = 3     # runs to one room before the rooms the robot was seen to cross on them are acted on
+ROUTE_FRESH_S = 30      # a drawn position older than this is not part of the trail
+ROUTE_DWELL_S = 15      # a room counts as crossed once the robot was drawn in it twice, or this long, in one run
 ROOM_LEVEL_REQUESTS = False   # True: a Clean-when-vacant request may start with people elsewhere on the floor
 FULL_POWER_VACANCY = None
 SMART = None     # "always" | "day": the robot's own automatic mode (it picks vacuum/mop per room); night keeps quiet tiers
@@ -1703,6 +1706,7 @@ class Pilot:
                     row.update(blocked_by=first["segment"], transit_root=first["segment"],
                                transit_block_kind=first["kind"])
                 row.pop("explore", None)
+        self.learned_route_blocks(out, self.route_barriers(out))
         return out
 
     def route_barriers(self, status):
@@ -2241,6 +2245,76 @@ class Pilot:
         self.log("manual_retry", request_id=request_id, rooms=item.get("rooms"), attempts=item["attempts"],
                  next_attempt=item["next_attempt"], why=why)
 
+    def note_route(self, now):
+        """During a run, keep the trail of rooms the floor drawing puts the robot in (the locator's plan_room, from
+        the robot's own position through the room-outline fit): the way it really goes, not the way a graph of doors
+        says it could. Only fresh positions the locator does not doubt are kept."""
+        D = self.D
+        if not LOCATOR_SENSOR or D.get("phase") in (None, "idle"):
+            return
+        a = self.get(LOCATOR_SENSOR).get("attributes") or {}
+        room, seen = a.get("plan_room"), a.get("plan_at")
+        if not room or a.get("plan_source") != "room_outlines" or a.get("position_suspect") \
+                or type(seen) not in (int, float) or not 0 <= now - seen <= ROUTE_FRESH_S:
+            return
+        trail = D.setdefault("trail", [])
+        if trail and trail[-1][0] == room:
+            if seen > trail[-1][2]:
+                trail[-1][2], trail[-1][3] = seen, trail[-1][3] + 1
+        else:
+            trail.append([room, seen, seen, 1])
+            del trail[:-400]
+
+    def fold_route(self, targets, why, kind, now):
+        """A run is over: file its trail (robot-routes*.jsonl in the data directory, one line a run) and, for a run to
+        a single room, count which other rooms the robot crossed on it. -> the record, or None without a trail."""
+        trail = self.D.pop("trail", None) or []
+        if not trail or not targets:
+            return None
+        seen = {}
+        for room, first, last, n in trail:
+            row = seen.setdefault(room, [0.0, 0])
+            row[0], row[1] = row[0] + (last - first), row[1] + n
+        crossed = sorted(room for room, (secs, n) in seen.items()
+                         if room not in targets and (n >= 2 or secs >= ROUTE_DWELL_S))
+        record = {"t": int(now), "started": self.D.get("run_started"), "targets": list(targets), "why": why, "kind": kind,
+                  "order": [row[0] for row in trail][:80], "crossed": crossed,
+                  "seconds": {room: round(v[0]) for room, v in seen.items()}}
+        try:
+            with open(str(self.path).replace(".json", "") + "-routes.jsonl", "a", encoding="utf-8") as out:
+                out.write(json.dumps(record, separators=(",", ":")) + "\n")
+        except OSError as ex:
+            self.log("route_write_failed", error=repr(ex))
+        if len(targets) == 1:      # several rooms sent together are cleaned in the robot's own order: not attributable
+            learned = self.D.setdefault("routes", {}).setdefault(targets[0], {"runs": 0, "crossed": {}})
+            learned["runs"] += 1
+            learned["last"] = int(now)
+            for room in crossed:
+                learned["crossed"][room] = learned["crossed"].get(room, 0) + 1
+        self.log("route", targets=list(targets), crossed=crossed)
+        return record
+
+    def learned_route_blocks(self, out, barriers):
+        """Hold a room when the robot has been SEEN to cross a held room on at least half of its runs there (three
+        runs or more). This only ever adds a hold: the passage graph already holds a room when any possible way to it
+        crosses a held room, and what was seen covers the ways the graph does not know."""
+        words = {"untidy": "is vacuum unsafe", "guest": "has a guest staying there",
+                 "sleep": "is protected for sleep", "chore": "has a kid's job in progress or waiting for a check"}
+        for seg, row in out.items():
+            learned = (self.D.get("routes") or {}).get(seg)
+            if not learned or learned.get("runs", 0) < ROUTE_LEARN_MIN or row.get("blocked"):
+                continue
+            for other, n in sorted((learned.get("crossed") or {}).items(), key=lambda kv: (-kv[1], kv[0])):
+                if other == seg or n * 2 < learned["runs"] or other not in barriers:
+                    continue
+                kind = barriers[other]["kinds"][0]
+                row.update(eligible=False, blocked=True, block_kind="transit", blocked_by=other, transit_root=other,
+                           transit_block_kind=kind, learned_route=True,
+                           why="the robot went through %s on %d of its %d runs to this room, and %s %s" % (
+                               other, n, learned["runs"], other, words.get(kind, "is blocked")))
+                row.pop("explore", None)
+                break
+
     def finish(self, why, now):
         D = self.D
         run_kind = D.get("run_kind") or "auto"
@@ -2260,6 +2334,7 @@ class Pilot:
                 D.update(fail_streak=0, backoff_until=0)
         groups = D.get("groups") or []
         run_rooms = list(dict.fromkeys(r for g in groups for r in (g.get("rooms") or [])))
+        self.fold_route(run_rooms, why, run_kind, now)
         cancel_forget = bool(D.pop("cancel_forget", False))
         if run_kind == "manual":
             self.finish_manual(why == "done", why, now)
@@ -2468,6 +2543,7 @@ class Pilot:
             D["hands_off"] = None
             D["docked_since"] = 0
         self.night_voice()
+        self.note_route(now)
         v = self.get(VAC)
         vs = v.get("state")
         self.pin_map(vs, now)
@@ -3046,6 +3122,7 @@ class Pilot:
                                 "why": D.get("incomplete_why")},
                  "visits": {k: datetime.fromtimestamp(t).strftime("%a %H:%M") for k, t in D["visits"].items()},
                  "segments": status, "route_faults": self.route_faults(status), "route_dock": DOCK_SEGMENT,
+                 "routes_seen": D.get("routes") or {},
                  "suction_now": ((self.get(VAC).get("attributes") or {}).get("fan_speed") or "unknown"
                                  if FULL_POWER_VACANCY else self.tier()),
                  **({"suction_target": self.tier()} if FULL_POWER_VACANCY else {}), "phase": D["phase"],

@@ -2875,6 +2875,46 @@ class Vacuum(unittest.TestCase):
         self.assertIn(va.CLEAN_SCRIPT, self.tick())                       # the hold is over: the vacant floor is cleaned
         self.assertFalse(self.p.D["evening_hold"])
 
+    def test_the_rooms_the_robot_really_crosses_are_learned_and_can_hold_a_room(self):
+        va, p = self.va, self.p
+        self.addCleanup(setattr, va, "LOCATOR_SENSOR", va.LOCATOR_SENSOR)
+        va.LOCATOR_SENSOR = "sensor.robot_room_live"
+        seen = lambda room, **more: self.S("sensor.robot_room_live", room, plan_room=room, plan_source="room_outlines",
+                                           plan_at=self.now[0], **more)
+        for run in range(3):
+            p.D.update(phase="running", run_started=self.now[0], groups=[{"mode": "vacuum", "rooms": ["Hall"]}], gi=0)
+            for room, readings in (("Kitchen", 1), ("Living Room", 3), ("Hall", 4), ("Entry", 1 if run else 0)):
+                for _ in range(readings):
+                    self.now[0] += 16
+                    seen(room)
+                    p.note_route(self.now[0])
+            self.now[0] += 16
+            seen("Family Room", position_suspect=True)          # a doubted position is no part of the trail
+            p.note_route(self.now[0])
+            record = p.fold_route(["Hall"], "done", "auto", self.now[0])
+        self.assertEqual(record["crossed"], ["Living Room"])    # one passing reading of Kitchen or Entry is not a crossing
+        self.assertEqual(record["order"], ["Kitchen", "Living Room", "Hall", "Entry"])
+        self.assertEqual(p.D["routes"]["Hall"]["runs"], 3)
+        self.assertEqual(p.D["routes"]["Hall"]["crossed"], {"Living Room": 3})
+        self.assertEqual(len((self.tmp / "v-routes.jsonl").read_text().splitlines()), 3)
+        self.assertNotIn("trail", p.D)
+        rows = {"Hall": {"eligible": True}, "Living Room": {"eligible": True}, "Kitchen": {"eligible": True}}
+        p.learned_route_blocks(rows, {})
+        self.assertTrue(rows["Hall"]["eligible"])               # nothing on its way is held
+        p.learned_route_blocks(rows, {"Living Room": {"kinds": ["untidy"], "spaces": []}})
+        self.assertEqual((rows["Hall"]["blocked"], rows["Hall"]["blocked_by"], rows["Hall"]["why"]),
+                         (True, "Living Room", "the robot went through Living Room on 3 of its 3 runs to this room, "
+                                               "and Living Room is vacuum unsafe"))
+        self.assertTrue(rows["Kitchen"]["eligible"])            # no runs learned for it: untouched
+        p.D["routes"]["Hall"]["runs"] = 2                       # two runs are not yet a habit
+        rows = {"Hall": {"eligible": True}}
+        p.learned_route_blocks(rows, {"Living Room": {"kinds": ["untidy"], "spaces": []}})
+        self.assertTrue(rows["Hall"]["eligible"])
+        p.D.update(phase="running", groups=[{"mode": "vacuum", "rooms": ["Hall", "Kitchen"]}], gi=0)
+        seen("Entry"); p.note_route(self.now[0]); self.now[0] += 16; seen("Entry"); p.note_route(self.now[0])
+        self.assertEqual(p.fold_route(["Hall", "Kitchen"], "done", "auto", self.now[0])["crossed"], ["Entry"])
+        self.assertEqual(p.D["routes"]["Hall"]["runs"], 2)      # two rooms sent together teach neither
+
     def test_a_fault_sentence_names_the_room_the_locator_believes(self):
         va = self.va
         self.addCleanup(setattr, va, "LOCATOR_SENSOR", va.LOCATOR_SENSOR)
