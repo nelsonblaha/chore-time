@@ -2389,6 +2389,8 @@ def live_cfg(c, board, assisted=None):
         public = {key: value for key, value in kid.items() if key != "pin_hash"}
         if kid.get("pin_hash"):
             public["pin_required"] = True
+        elif kid.get("login_approval"):
+            public["approval_required"] = True     # no PIN yet: a grown-up confirms it is them on a shared screen
         kids.append(public)
     return dict(c, chores=out, kids=kids)
 
@@ -2480,6 +2482,34 @@ def valid_kid_session(token, kid, ip, now=None):
     now = time.time() if now is None else float(now)
     row = (GUARD.get("kid_sessions") or {}).get(str(token or "")) or {}
     return row.get("kid") == kid and row.get("ip") == ip and float(row.get("until") or 0) > now
+
+
+KID_LOGIN_ASK_S = 5 * 60        # how long a kid's "is it me?" request waits for a grown-up
+KID_LOGIN_USE_S = 2 * 60        # how long the grown-up's yes stays usable on that screen
+KID_LOGIN_RETRY_S = 2 * 60      # after a no, the same screen cannot ask again for that kid this long
+
+
+def kid_login_guarded(profile, ip):
+    """A kid without a PIN whose profile needs a grown-up's yes on a shared kid screen (`login_approval`).
+
+    Setting a PIN replaces it. It applies to the shared Hubs only: a parent's Home Assistant login and a
+    child's own enrolled phone already say who is there.
+    """
+    if not profile or profile.get("pin_hash") or not profile.get("login_approval"):
+        return False
+    return (display_for_ip(ip) or {}).get("kind") == "hub"
+
+
+def use_kid_login_approval(nonce, kid, ip, now=None):
+    """Spend a grown-up's yes: once, for that kid, on the screen that asked."""
+    now = time.time() if now is None else float(now)
+    row = ADULT_REQ.get(str(nonce or "")) or {}
+    if row.get("purpose") != "kid_login" or row.get("kid") != kid or row.get("ip") != ip \
+            or row.get("status") != "ok" or row.get("used") or float(row.get("until") or 0) <= now:
+        return False
+    row["used"] = True
+    save_adult_requests()
+    return True
 
 
 HUB_CHILD_REFRESH_S = 30
@@ -3498,9 +3528,10 @@ def derive():
     assist_requests = [{"nonce": n, "kid": r.get("kid"), "chore": r.get("chore"), "reward": r.get("reward"),
                         "first_pin": bool(r.get("first_pin")),
                         "purpose": r.get("purpose"), "who": r.get("who"), "ts": r["ts"],
-                        "expires": r["ts"] + ADULT_REQUEST_TTL_S}
-                       for n, r in ADULT_REQ.items() if r.get("purpose") in ("assist", "reward", "pin_reset")
-                       and r.get("status") == "pending" and time.time() - r["ts"] <= ADULT_REQUEST_TTL_S] \
+                        **({"where": r.get("where")} if r.get("purpose") == "kid_login" else {}),
+                        "expires": r["ts"] + adult_request_ttl(r)}
+                       for n, r in ADULT_REQ.items() if r.get("purpose") in ("assist", "reward", "pin_reset", "kid_login")
+                       and r.get("status") == "pending" and time.time() - r["ts"] <= adult_request_ttl(r)] \
         if "ADULT_REQ" in globals() else []
     pin_reset_open = {r["kid"]: {"until": r.get("until"), "nonce": n,
                                   "first_pin": bool(r.get("first_pin"))}
@@ -3903,6 +3934,14 @@ ADULT_REQ_FILE = DATA / "adult_requests.json"
 ADULT_REQUEST_TTL_S = 10 * 60
 
 
+def adult_request_ttl(row):
+    """How long a request waits for a grown-up before it times out."""
+    purpose = (row or {}).get("purpose")
+    if purpose == "kid_login":
+        return KID_LOGIN_ASK_S
+    return ADULT_REQUEST_TTL_S if purpose in ("assist", "reward", "pin_reset") else 120
+
+
 def load_adult_requests():
     """Keep short-lived consent dialogs through an ordinary service reload."""
     try:
@@ -3936,10 +3975,13 @@ def send_adult_request(nonce, who, where):
     except OSError:
         return
     req = ADULT_REQ.get(nonce) or {}
-    if req.get("purpose") in ("assist", "reward", "pin_reset"):
+    if req.get("purpose") in ("assist", "reward", "pin_reset", "kid_login"):
         c = cfg()
         kn = next((k["name"] for k in c["kids"] if k["id"] == req.get("kid")), req.get("kid", "A kid"))
-        if req.get("purpose") == "pin_reset":
+        if req.get("purpose") == "kid_login":
+            title, message = "Chores: is this %s?" % kn, "Someone at the %s wants to open %s's chores. Is it really %s?" % (
+                where, kn, kn)
+        elif req.get("purpose") == "pin_reset":
             if req.get("first_pin"):
                 title, message = "Chores: first PIN", "%s wants to set their first PIN. Approve a 10-minute setup window?" % kn
             else:
@@ -3954,6 +3996,9 @@ def send_adult_request(nonce, who, where):
                 kn, ch.get("name", "this chore"), ch.get("points", "?"))
         actions = [{"action": "CHORE_OK_" + nonce, "title": ("Approve setup" if req.get("first_pin") else "Open reset") if req.get("purpose") == "pin_reset" else "Allow now" if req.get("purpose") == "reward" else "Help now"},
                    {"action": "CHORE_NO_" + nonce, "title": "Dismiss" if req.get("purpose") == "pin_reset" else "Busy, later (1 hour)"}]
+        if req.get("purpose") == "kid_login":
+            actions = [{"action": "CHORE_OK_" + nonce, "title": "Yes, it's " + kn},
+                       {"action": "CHORE_NO_" + nonce, "title": "No"}]
     else:
         title = "Chores: is this you?"
         message = f"Someone at the {where} wants grown-up mode as {who.title()}."
@@ -4441,14 +4486,19 @@ def expire_adult_requests(now=None):
 def resolve_assist_request(nonce, ok, by):
     """Resolve one adult-required invitation exactly once."""
     r = ADULT_REQ.get(nonce)
-    if not r or r.get("purpose") not in ("assist", "reward", "pin_reset") or r.get("status") != "pending":
+    if not r or r.get("purpose") not in ("assist", "reward", "pin_reset", "kid_login") \
+            or r.get("status") != "pending":
         return None
     r["status"] = "ok" if ok else "no"
-    if ok and r.get("purpose") == "pin_reset":
+    if r.get("purpose") == "kid_login":
+        # Yes opens that kid's profile once on the screen that asked. No is only "not now": nobody is marked busy.
+        r["until"] = time.time() + (KID_LOGIN_USE_S if ok else KID_LOGIN_RETRY_S)
+        r["by"] = by
+    elif ok and r.get("purpose") == "pin_reset":
         r["until"] = time.time() + ADULT_REQUEST_TTL_S
     elif ok and r.get("purpose") == "assist":
         append({"type": "assist_ok", "kid": r["kid"], "chore": r["chore"], "by": by})
-    elif not ok and r.get("purpose") != "pin_reset":
+    elif not ok and r.get("purpose") not in ("pin_reset", "kid_login"):
         r["until"] = time.time() + 3600
         append({"type": "adult_busy", "kid": r["kid"], "chore": r.get("chore"), "reward": r.get("reward"),
                 "by": by, "until": r["until"]})
@@ -4465,7 +4515,7 @@ def resolve_phone_adult_request(nonce, ok):
     r = ADULT_REQ.get(nonce)
     if not r or r.get("status") != "pending":
         return None
-    if r.get("purpose") in ("assist", "reward", "pin_reset"):
+    if r.get("purpose") in ("assist", "reward", "pin_reset", "kid_login"):
         return resolve_assist_request(nonce, ok, r["who"])
     r["status"] = "ok" if ok else "no"
     save_adult_requests()
@@ -5498,6 +5548,11 @@ class H(BaseHTTPRequestHandler):
             if not kid_:
                 return self.send(404, {"error": "unknown kid"})
             if not kid_.get("pin_hash"):
+                if kid_login_guarded(kid_, display_ip_):
+                    if not use_kid_login_approval(b.get("approval"), kid_["id"], display_ip_):
+                        return self.send(403, {"error": "A grown-up needs to say it is you.",
+                                               "approval_required": True})
+                    ilog({"src": "kid_login", "kid": kid_["id"], "ip": display_ip_, "action": "opened"})
                 if kid_marked_home(kid_) is False:
                     open_fraud_case(kid_["id"], "away_profile", display_ip_)
                 evidence_ = record_kid_display_presence(c, kid_["id"], display_ip_, verified=False)
@@ -5829,9 +5884,11 @@ class H(BaseHTTPRequestHandler):
             # for someone else. A kid who has a PIN proves it there before their routine is turned in.
             shown_on_ = display_for_ip(display_ip_) or {}
             owner_ = next((k_ for k_ in c["kids"] if k_["id"] == b.get("kid")), {})
-            if shown_on_.get("kind") == "hub" and owner_.get("pin_hash") \
+            if shown_on_.get("kind") == "hub" and (owner_.get("pin_hash") or kid_login_guarded(owner_, display_ip_)) \
                     and not valid_kid_session(b.get("kid_session"), b.get("kid"), display_ip_):
-                return self.send(403, {"error": "Enter your PIN first.", "pin_required": True})
+                return self.send(403, {"error": "Enter your PIN first.", "pin_required": True}
+                                 if owner_.get("pin_hash") else
+                                 {"error": "A grown-up needs to say it is you.", "approval_required": True})
         if p in ("/api/start", "/api/report", "/api/spend", "/api/claim", "/api/team", "/api/resume") and b.get("chore") != "get_dressed" \
                 and (st.get("dress") or {}).get("on") and (st["dress"]["kids"].get(b.get("kid")) or "ready") != "ready":
             return self.send(409, {"error": "Put on your clothes first!"})
@@ -5972,8 +6029,8 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/adult_request_cancel":
             nonce_ = str(b.get("nonce") or "")
             r_ = ADULT_REQ.get(nonce_)
-            if not r_ or r_.get("purpose") not in ("assist", "reward") or r_.get("status") != "pending" \
-                    or r_.get("kid") != b.get("kid"):
+            if not r_ or r_.get("purpose") not in ("assist", "reward", "kid_login") or r_.get("status") != "pending" \
+                    or r_.get("kid") != b.get("kid") or (r_.get("purpose") == "kid_login" and r_.get("ip") != display_ip_):
                 return self.send(409, {"error": "that request is no longer waiting"})
             r_["status"] = "canceled"
             save_adult_requests()
@@ -6008,7 +6065,7 @@ class H(BaseHTTPRequestHandler):
             if not r:
                 return self.send(404, {"error": "unknown request"})
             timed_out_ = False
-            ttl_ = ADULT_REQUEST_TTL_S if r.get("purpose") in ("assist", "reward", "pin_reset") else 120
+            ttl_ = adult_request_ttl(r)
             if r["status"] == "pending" and time.time() - r["ts"] > ttl_:
                 r["status"] = "timeout"
                 timed_out_ = True
@@ -6022,6 +6079,36 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"ok": True, "status": r["status"],
                                    **({"state": derive(), "until": r.get("until")}
                                       if r.get("purpose") in ("assist", "reward", "pin_reset") else {})})
+        if p == "/api/kid_login_request":
+            kid_ = next((x for x in c["kids"] if x["id"] == b.get("kid")), None)
+            if not kid_:
+                return self.send(404, {"error": "unknown kid"})
+            if not kid_login_guarded(kid_, display_ip_):
+                return self.send(400, {"error": "This profile does not need a grown-up."})
+            mine_ = [(n, r) for n, r in ADULT_REQ.items() if r.get("purpose") == "kid_login"
+                     and r.get("kid") == kid_["id"] and r.get("ip") == display_ip_]
+            said_no_ = max([float(r.get("until") or 0) for _, r in mine_ if r.get("status") == "no"] + [0])
+            if said_no_ > time.time():
+                return self.send(409, {"error": "A grown-up said not now. You can ask again in a couple of minutes.",
+                                       "until": said_no_})
+            # A second tap, or a refreshed screen, rejoins the request that is already waiting: one push, not two.
+            nonce_ = next((n for n, r in mine_ if (r.get("status") == "pending" and time.time() - r["ts"] < KID_LOGIN_ASK_S)
+                           or (r.get("status") == "ok" and not r.get("used")
+                               and float(r.get("until") or 0) > time.time())), None)
+            if not nonce_:
+                target_ = LEAD_ADULT if ADULT_NOTIFY.get(LEAD_ADULT) else (available_request_adult(st) or LEAD_ADULT)
+                if not target_:
+                    return self.send(409, {"error": "No grown-up is set up to answer."})
+                where_ = next((h.get("name") or k_.replace("_", " ").title() + " Hub" for k_, h in HUBS.items()
+                               if h.get("ip") == display_ip_), "chore screen")
+                nonce_ = uuid.uuid4().hex[:8]
+                ADULT_REQ[nonce_] = {"who": target_, "ip": display_ip_, "ts": time.time(), "status": "pending",
+                                     "purpose": "kid_login", "kid": kid_["id"], "where": where_}
+                save_adult_requests()
+                threading.Thread(target=send_adult_request, args=(nonce_, target_, where_), daemon=True).start()
+                ilog({"src": "kid_login", "kid": kid_["id"], "ip": display_ip_, "action": "asked", "who": target_})
+                after_change()
+            return self.send(200, {"ok": True, "nonce": nonce_})
         if p == "/api/news_seen":
             try:
                 seen = json.loads(NEWS_SEEN.read_text())

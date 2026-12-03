@@ -1229,6 +1229,101 @@ class HubChildSessions(Case):
         code, done = self.app.post_from(self.HUB_ONE, "/api/report", dict(report, kid="max"))
         self.assertEqual((code, done["event"]["kid"]), (200, "max"), done)
 
+    def guard_max(self):
+        config = json.loads((self.app.dir / "chores.json").read_text())
+        next(k for k in config["kids"] if k["id"] == "max")["login_approval"] = True
+        (self.app.dir / "chores.json").write_text(json.dumps(config))
+        sent = []
+        self.s.send_adult_request = lambda nonce, who, where: sent.append((nonce, who, where))
+        return sent
+
+    def test_a_kid_without_a_pin_can_be_guarded_by_a_grown_ups_yes(self):
+        sent = self.guard_max()
+        kids = {k["id"]: k for k in self.app.state()["config"]["kids"]}
+        self.assertTrue(kids["max"].get("approval_required"))
+        self.assertNotIn("approval_required", kids["ava"])        # a PIN replaces the guard
+        self.assertNotIn("approval_required", kids["zoe"])        # and it is opt-in per kid
+        code, refused = self.app.post_from(self.HUB_ONE, "/api/kid_unlock", {"kid": "max"})
+        self.assertEqual((code, refused.get("approval_required")), (403, True), refused)
+        self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/kid_unlock", {"kid": "zoe"})[0], 200)
+        code, ask = self.app.post_from(self.HUB_ONE, "/api/kid_login_request", {"kid": "max"})
+        self.assertEqual(code, 200, ask)
+        again = self.app.post_from(self.HUB_ONE, "/api/kid_login_request", {"kid": "max"})[1]
+        self.assertEqual((again["nonce"], len(sent)), (ask["nonce"], 1))       # a second tap is not a second push
+        self.assertEqual(sent[0][1:], (self.s.LEAD_ADULT, "Room Hub Hub"))
+        waiting = self.app.state()["assist_requests"]
+        self.assertEqual([(r["purpose"], r["kid"], r["where"]) for r in waiting], [("kid_login", "max", "Room Hub Hub")])
+        # Not yet answered: the request alone opens nothing.
+        self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/kid_unlock",
+                                            {"kid": "max", "approval": ask["nonce"]})[0], 403)
+        self.assertEqual(self.app.post("/api/assist_answer", {"nonce": ask["nonce"], "by": "nobody", "ok": True})[0], 400)
+        # Any grown-up may answer from the grown-ups' page, not only the one who was pushed.
+        self.assertEqual(self.app.post("/api/assist_answer", {"nonce": ask["nonce"], "by": "casey", "ok": True})[0], 200)
+        self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/adult_status", {"nonce": ask["nonce"]})[1]["status"], "ok")
+        self.assertEqual(self.app.state()["assist_requests"], [])
+        # The yes belongs to that kid on the screen that asked, once.
+        for ip, kid in ((self.HUB_TWO, "max"), (self.HUB_ONE, "zoe")):
+            reply = self.app.post_from(ip, "/api/kid_unlock", {"kid": kid, "approval": ask["nonce"]})
+            self.assertNotEqual((reply[0], kid), (200, "max"))
+        self.assertEqual(self.app.post_from(self.HUB_TWO, "/api/kid_unlock",
+                                            {"kid": "max", "approval": ask["nonce"]})[0], 403)
+        code, opened = self.app.post_from(self.HUB_ONE, "/api/kid_unlock", {"kid": "max", "approval": ask["nonce"]})
+        self.assertEqual(code, 200, opened)
+        self.assertTrue(self.s.valid_kid_session(opened["kid_session"], "max", self.HUB_ONE))
+        self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/kid_unlock",
+                                            {"kid": "max", "approval": ask["nonce"]})[0], 403)   # spent
+        self.assertNotIn("assist_ok", {e["type"] for e in self.s.read_events()})
+        self.assertNotIn("adult_busy", {e["type"] for e in self.s.read_events()})
+
+    def test_a_guarded_kids_login_can_be_refused_or_time_out_and_a_pin_ends_the_guard(self):
+        sent = self.guard_max()
+        ask = self.app.post_from(self.HUB_ONE, "/api/kid_login_request", {"kid": "max"})[1]
+        self.assertEqual(self.app.post("/api/assist_answer", {"nonce": ask["nonce"], "by": "jordan", "ok": False})[0], 200)
+        self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/adult_status", {"nonce": ask["nonce"]})[1]["status"], "no")
+        self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/kid_unlock",
+                                            {"kid": "max", "approval": ask["nonce"]})[0], 403)
+        self.assertEqual(self.s.adult_busy_state(self.s.read_events()).get("jordan", 0), 0)   # no is not "busy for an hour"
+        code, soon = self.app.post_from(self.HUB_ONE, "/api/kid_login_request", {"kid": "max"})
+        self.assertEqual((code, len(sent)), (409, 1), soon)        # no buzzing a grown-up again straight away
+        self.s.ADULT_REQ[ask["nonce"]]["until"] = time.time() - 1
+        later = self.app.post_from(self.HUB_ONE, "/api/kid_login_request", {"kid": "max"})[1]
+        self.assertNotEqual(later["nonce"], ask["nonce"])
+        self.s.ADULT_REQ[later["nonce"]]["ts"] -= self.s.KID_LOGIN_ASK_S + 1
+        self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/adult_status", {"nonce": later["nonce"]})[1]["status"],
+                         "timeout")
+        self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/kid_unlock",
+                                            {"kid": "max", "approval": later["nonce"]})[0], 403)
+        # A kid who walks away takes the question back, from the screen that asked only.
+        third = self.app.post_from(self.HUB_ONE, "/api/kid_login_request", {"kid": "max"})[1]
+        self.assertEqual(self.app.post_from(self.HUB_TWO, "/api/adult_request_cancel",
+                                            {"nonce": third["nonce"], "kid": "max"})[0], 409)
+        self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/adult_request_cancel",
+                                            {"nonce": third["nonce"], "kid": "max"})[0], 200)
+        self.assertEqual(self.app.state()["assist_requests"], [])
+        self.assertEqual(self.app.post("/api/assist_answer", {"nonce": third["nonce"], "by": "jordan", "ok": True})[0], 409)
+        # Away from the shared Hubs (a parent's own login, a browser) the guard does not apply.
+        self.assertEqual(self.app.post("/api/kid_unlock", {"kid": "max"})[0], 200)
+        self.assertEqual(self.app.post("/api/kid_login_request", {"kid": "max"})[0], 400)
+        self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/kid_login_request", {"kid": "ava"})[0], 400)
+        # Once the kid has a PIN, the PIN is the login and nobody is asked.
+        config = json.loads((self.app.dir / "chores.json").read_text())
+        next(k for k in config["kids"] if k["id"] == "max")["pin_hash"] = self.s.make_kid_pin_hash("4321")
+        (self.app.dir / "chores.json").write_text(json.dumps(config))
+        self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/kid_unlock", {"kid": "max", "pin": "4321"})[0], 200)
+        self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/kid_login_request", {"kid": "max"})[0], 400)
+
+    def test_a_guarded_kids_bedtime_routine_needs_the_grown_ups_yes_too(self):
+        self.guard_max()
+        self.assertEqual(self.app.post("/api/bedtime", {"by": "jordan", "on": True})[0], 200)
+        report = {"kid": "max", "chore": "brush_teeth", "feeling": "ok"}
+        code, refused = self.app.post_from(self.HUB_ONE, "/api/report", report)
+        self.assertEqual((code, refused.get("approval_required")), (403, True), refused)
+        ask = self.app.post_from(self.HUB_ONE, "/api/kid_login_request", {"kid": "max"})[1]
+        self.assertEqual(self.app.post("/api/assist_answer", {"nonce": ask["nonce"], "by": "jordan", "ok": True})[0], 200)
+        token = self.app.post_from(self.HUB_ONE, "/api/kid_unlock", {"kid": "max", "approval": ask["nonce"]})[1]["kid_session"]
+        code, done = self.app.post_from(self.HUB_ONE, "/api/report", dict(report, kid_session=token))
+        self.assertEqual((code, done["event"]["kid"]), (200, "max"), done)
+
     def test_only_each_physical_hubs_live_child_credential_sets_its_foreground_name(self):
         self.assertEqual(self.app.post("/api/hub_heartbeat", {"kid": "ava", "kid_session": "fake"})[0], 403)
         self.assertEqual(self.app.post_from(self.HUB_ONE, "/api/hub_heartbeat", {"kid": None})[0], 200)

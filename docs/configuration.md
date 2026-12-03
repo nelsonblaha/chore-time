@@ -17,7 +17,8 @@ The data folder also holds `ledger.jsonl` (every event, append-only) and some sm
     {"id": "ava", "name": "Ava", "color": "#d0103a", "icon": "1f430",   // icon = Twemoji code point
      "home_entity": "input_boolean.ava_home",        // optional: streaks skip days this was off
      "family_color": "#8e24aa",                       // optional: some signal bulbs show this beside her colour
-     "toy_swap": true, "presents": 6}                 // optional: presents stash for trading old toys
+     "toy_swap": true, "presents": 6,                 // optional: presents stash for trading old toys
+     "login_approval": true}                          // optional: until this kid sets a PIN, a grown-up confirms it is them (below)
   ],
   "inspectors": [{"id": "jordan", "name": "Jordan", "icon": "1f9d4", "color": "#00e676"}],   // grown-ups
   "rewards": [
@@ -38,6 +39,13 @@ The data folder also holds `ledger.jsonl` (every event, append-only) and some sm
   "chores": [ ... ]
 }
 ```
+
+A kid chooses their own PIN on the kids' screen, and from then on the PIN opens their profile. For a kid who
+has none yet, `"login_approval": true` guards the profile on the shared Hubs instead: opening it (and turning
+in the bedtime routine) asks a grown-up "is it really them?". The lead adult gets the push with Yes and No
+buttons, on the watch too when its buzz gate allows, and any grown-up can answer under "Waiting for you" on the
+grown-ups' page. A yes opens that kid's profile once, on the screen that asked; a no lets them ask again a
+couple of minutes later. A parent's own Home Assistant login and a child's enrolled phone are not asked.
 
 The reward ids `show`, `movie` and `games` unlock TVs: streaming/casting, streaming/casting, and HDMI (a console) respectively. A reward with `minutes` runs as an on-screen timer instead.
 
