@@ -2990,6 +2990,11 @@ class Vacuum(unittest.TestCase):
         self.assertEqual((rows["Hall"]["blocked_by"], rows["Hall"]["why"]),
                          ("Living Room", "sent to this room the robot strayed into Living Room for minutes (1 run ended "
                                          "for it), and Living Room is vacuum unsafe"))
+        p.D["routes"]["Hall"]["stray_note"] = "seen on an earlier run"       # a record entered by hand says so
+        rows = {"Hall": {"eligible": True}}
+        p.learned_route_blocks(rows, {"Living Room": {"kinds": ["untidy"], "spaces": []}})
+        self.assertEqual(rows["Hall"]["why"], "sent to this room the robot strayed into Living Room for minutes (seen "
+                                              "on an earlier run), and Living Room is vacuum unsafe")
         rows = {"Hall": {"eligible": True}}
         p.learned_route_blocks(rows, {})                         # Living Room tidy again: the Hall is free
         self.assertTrue(rows["Hall"]["eligible"])

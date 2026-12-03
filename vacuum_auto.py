@@ -2385,16 +2385,17 @@ class Pilot:
             if not learned or row.get("blocked"):
                 continue
             # a run that had to be ended because the robot lingered in a held room is not a passing glimpse: once is
-            # enough, for as long as that room is held
+            # enough, for as long as that room is held (`stray_note`: words for a record entered by hand from a run
+            # made before the guard existed, shown in place of the count)
             lingered = next((other for other in sorted(learned.get("strayed") or {}) if other in barriers), None)
             if lingered:
                 kind = barriers[lingered]["kinds"][0]
                 row.update(eligible=False, blocked=True, block_kind="transit", blocked_by=lingered,
                            transit_root=lingered, transit_block_kind=kind, learned_route=True,
-                           why="sent to this room the robot strayed into %s for minutes (%d run%s ended for it), "
-                               "and %s %s" % (lingered, learned["strayed"][lingered],
-                                              "" if learned["strayed"][lingered] == 1 else "s", lingered,
-                                              words.get(kind, "is blocked")))
+                           why="sent to this room the robot strayed into %s for minutes (%s), and %s %s" % (
+                               lingered, learned.get("stray_note") or "%d run%s ended for it" % (
+                                   learned["strayed"][lingered], "" if learned["strayed"][lingered] == 1 else "s"),
+                               lingered, words.get(kind, "is blocked")))
                 row.pop("explore", None)
                 continue
             if learned.get("runs", 0) < ROUTE_LEARN_MIN:
