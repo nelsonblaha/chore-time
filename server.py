@@ -4811,6 +4811,92 @@ def after_change():
     threading.Thread(target=lambda: (push_ha(derive()), push_state_sensor()), daemon=True).start()
 
 
+# ---- who may talk to this port -------------------------------------------------------------------------------
+# The port is on the house network, where "can reach it" says nothing about who is asking. So it answers this
+# machine itself and the screens house.json names, and a grown-up's action also needs proof of the grown-up.
+LOCAL_PEERS = ("127.0.0.1", "::1")
+OPEN_GET = ("/health", "/api/failover/status")              # status only, nothing about the family
+OWN_SECRET_POST = ("/api/failover/probe", "/api/vacuum/button")   # each checks its own secret
+ADULT_AT = {}                    # screen address or "ha:<user>" -> where a grown-up has just proved who they are
+ADULT_AT_IDLE_S = 30 * 60
+ADULT_AT_MAX_S = 4 * 3600
+ADULT_AT_LOCK_S = 120
+
+
+def access_mode():
+    """enforce (default) refuses, observe only records what it would refuse, open is the old behaviour."""
+    mode = str((HOUSE.get("access") or {}).get("mode") or "enforce")
+    return mode if mode in ("enforce", "observe", "open") else "enforce"
+
+
+def in_networks(ip, items):
+    for item in items or []:
+        try:
+            if ipaddress.ip_address(str(ip)) in ipaddress.ip_network(str(item), strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def access_listed(ip):
+    """An extra address or network house.json lets in as if it were one of the screens."""
+    access = HOUSE.get("access") or {}
+    return in_networks(ip, access.get("allow")) or any(
+        in_networks(ip, own) for own in (access.get("grown_up_devices") or {}).values())
+
+
+def grown_up_device(ip, who):
+    """house.json says this address is that grown-up's own phone or computer (for a house with no Home Assistant
+    to ask "is it you?")."""
+    return in_networks(ip, ((HOUSE.get("access") or {}).get("grown_up_devices") or {}).get(who))
+
+
+def note_refusal(ip, method, path, why, agent, enforced):
+    """Count every refusal; write one log row per address, path and reason every ten minutes (a refused screen
+    asks again every few seconds). Never the body."""
+    seen = GUARD.setdefault("access_refused", {})
+    key = (str(ip), method, path, why)
+    row = seen.setdefault(key, {"n": 0, "logged": 0.0})
+    row["n"] += 1
+    row["last"] = time.time()
+    if time.time() - row["logged"] > 600:
+        row["logged"] = time.time()
+        ilog({"src": "access", "ip": str(ip), "method": method, "path": path, "why": why,
+              "agent": str(agent or "")[:80], "enforced": bool(enforced), "n": row["n"]})
+    if len(seen) > 500:
+        for old in sorted(seen, key=lambda k: seen[k].get("last", 0))[:100]:
+            seen.pop(old, None)
+
+
+def adult_key(request_row):
+    """Where an approved grown-up request counts: the screen that asked, or the signed-in dashboard that asked."""
+    return "ha:" + request_row["ha_user"] if request_row.get("ha_user") else str(request_row.get("ip") or "")
+
+
+def adult_arrived(key, who, purpose="login"):
+    """The grown-up answered "It's me" for this screen: their actions are accepted from it for a while."""
+    now = time.time()
+    short = purpose == "lock"
+    ADULT_AT[key] = {"who": who, "idle_until": now + (ADULT_AT_LOCK_S if short else ADULT_AT_IDLE_S),
+                     "hard_until": now + (ADULT_AT_LOCK_S if short else ADULT_AT_MAX_S), "short": short}
+
+
+def adult_here(key, who):
+    row = ADULT_AT.get(key)
+    if not row:
+        return False
+    now = time.time()
+    if now > min(row["idle_until"], row["hard_until"]):
+        ADULT_AT.pop(key, None)
+        return False
+    if row["who"] != who:
+        return False
+    if not row["short"]:
+        row["idle_until"] = now + ADULT_AT_IDLE_S
+    return True
+
+
 def verified_ha_adult(headers, claimed):
     """Bind sensitive parent controls to the HA account that created the relay context."""
     user = str(headers.get("X-HA-User") or "")
@@ -4830,6 +4916,38 @@ class H(BaseHTTPRequestHandler):
             self._display_client_ip = trusted_display_client_ip(self.client_address[0], self.headers)
         return self._display_client_ip
 
+    def caller(self):
+        """local (this machine), screen (a configured Hub, TV or listed address) or None (anybody else)."""
+        if self.client_address[0] in LOCAL_PEERS:
+            return "local"
+        ip = self.display_client_ip()
+        kiosks = [k.get("ip") for k in (HOUSE.get("kiosks") or {}).values()]
+        if display_for_ip(ip) or ip in kiosks or access_listed(self.client_address[0]):
+            return "screen"
+        return None
+
+    def refused(self, why):
+        """True when this request must not be answered. In observe mode it is only written down."""
+        mode = access_mode()
+        if mode == "open":
+            return False
+        note_refusal(self.client_address[0], self.command, self.path.split("?")[0], why,
+                     self.headers.get("User-Agent"), mode == "enforce")
+        return mode == "enforce"
+
+    def grown_up_proven(self, who):
+        """A name in a request is not proof. Proof is: this machine's own tools; the dashboard relay acting for
+        that grown-up's own signed-in account; or a screen where that grown-up has just answered "It's me"."""
+        kind = self.caller()
+        user = self.headers.get("X-HA-User")
+        if kind == "local":
+            if user is None:
+                return True
+            return verified_ha_adult(self.headers, who) or adult_here("ha:" + str(user), who)
+        if kind == "screen":
+            return adult_here(self.display_client_ip(), who) or grown_up_device(self.client_address[0], who)
+        return False
+
     def send(self, code, body, ctype="application/json"):
         if code >= 400 and self.command == "POST":
             ilog({"src": "api", "ip": self.client_address[0], "path": self.path, "rejected": code,
@@ -4847,7 +4965,11 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         p = self.path.split("?")[0]
+        if p not in OPEN_GET and not self.caller() and self.refused("unknown address"):
+            return self.send(403, {"error": "This device is not one of the Chore Time screens."})
         display_ip_ = self.display_client_ip()
+        if p in ("/", "/kids"):
+            ADULT_AT.pop(display_ip_, None)     # back on the kids' page: the grown-up has left this screen
         if p in ("/tv", "/api/state"):
             GUARD["seen"][display_ip_] = (time.time(), self.headers.get("Referer") or "")
         if p in ("/", "/kids"):
@@ -4912,6 +5034,7 @@ class H(BaseHTTPRequestHandler):
                 if r_["ip"] == display_ip_ and r_["status"] == "ok" and not r_.get("used") and time.time() - r_["ts"] < 180 \
                         and r_.get("purpose", "login") == "login":
                     r_["used"] = True
+                    adult_arrived(adult_key(r_), r_["who"])
                     st["adult_go"] = r_["who"]
             return self.send(200, st)
         if p == "/api/failover/status":
@@ -4949,6 +5072,14 @@ class H(BaseHTTPRequestHandler):
             b = json.loads(self.rfile.read(n) or b"{}")
         except ValueError:
             return self.send(400, {"error": "bad json"})
+        if self.path not in OWN_SECRET_POST:
+            if not self.caller() and self.refused("unknown address"):
+                return self.send(403, {"error": "This device is not one of the Chore Time screens."})
+            by_ = b.get("by") if isinstance(b, dict) else None
+            if isinstance(by_, str) and by_ in {x["id"] for x in cfg()["inspectors"]} \
+                    and not self.grown_up_proven(by_) and self.refused("grown-up not proven"):
+                return self.send(403, {"error": "Only %s can do that. Ask for the grown-up check again." % by_,
+                                       "need_adult": True})
         if self.path == "/api/failover/probe":
             if not AUTHORITY.check_probe_token(self.headers.get("X-Chore-Failover-Probe")):
                 return self.send(403, {"error": "forbidden"})
@@ -6219,6 +6350,8 @@ class H(BaseHTTPRequestHandler):
                 where += " (to lock a TV)"
             ADULT_REQ[nonce] = {"who": who, "ip": display_ip_, "ts": time.time(), "status": "pending",
                                 "purpose": "lock" if b.get("purpose") == "lock" else "login"}
+            if self.client_address[0] in LOCAL_PEERS and self.headers.get("X-HA-User"):
+                ADULT_REQ[nonce]["ha_user"] = str(self.headers.get("X-HA-User"))
             save_adult_requests()
             ilog({"src": "adult", "action": "request", "who": who, "ip": display_ip_})
             threading.Thread(target=send_adult_request, args=(nonce, who, where), daemon=True).start()
@@ -6233,6 +6366,8 @@ class H(BaseHTTPRequestHandler):
                 r["status"] = "timeout"
                 timed_out_ = True
             if r["status"] == "ok" and r.get("purpose") in ("login", "lock"):
+                if not r.get("used"):
+                    adult_arrived(adult_key(r), r["who"], r["purpose"])
                 r["used"] = True
             save_adult_requests()
             if timed_out_:
@@ -9719,6 +9854,14 @@ def watch_grocy():
 RELAY_PASS = ("nonce", "status")   # small answers an HA-served page needs back (the grown-up watch check)
 
 
+def relay_step(last, val):
+    """-> (act on val, what to remember). A restarting Home Assistant shows "unavailable" and then the last
+    value again; that is the old action coming back, not a grown-up pressing it a second time."""
+    if val in ("unknown", "unavailable", "", None):
+        return False, last
+    return last is not None and val != last, val
+
+
 def watch_ha_actions():
     """HA-served inspection page writes {"a":..,"n":nonce,...} into input_text.chore_action."""
     try:
@@ -9731,7 +9874,8 @@ def watch_ha_actions():
         try:
             st = ha_get(RELAY_TEXT, tok)
             val = st.get("state")
-            if last is not None and val != last and val not in ("unknown", "unavailable", ""):
+            act, remember = relay_step(last, val)
+            if act:
                 try:
                     msg = json.loads(val)
                     a = msg.pop("a")
@@ -9765,7 +9909,7 @@ def watch_ha_actions():
                     GLOBAL_LAST["r"] = {"n": None, "ok": False, "error": "bad action"}
                     print("bad HA action", val, ex, flush=True)
                 push_state_sensor()
-            last = val
+            last = remember
             beat += 1
             if beat % 7 == 0:  # ~10 s: the grown-up got home -> send the jobs still waiting for inspection
                 expire_adult_requests()

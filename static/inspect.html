@@ -202,7 +202,9 @@ function openPackingWorkspace(packer){var q=[],base=HA_MODE?"/local/chore-packin
 function closePackingWorkspace(){$("packadminview").classList.remove("on");$("packadminframe").src="about:blank";document.body.style.overflow="";load()}
 var S=null,me=null,adjKid=null,adjPts=null,TSEL={};   // TSEL: per-kid stars picked on a team job, kept across refreshes
 try{me=localStorage.getItem("inspector")}catch(e){}
-function api(p,b){return fetch(p,{method:b?"POST":"GET",headers:{"Content-Type":"application/json"},body:b?JSON.stringify(b):undefined}).then(function(r){return r.json()})}
+function api(p,b){return fetch(p,{method:b?"POST":"GET",headers:{"Content-Type":"application/json"},body:b?JSON.stringify(b):undefined}).then(function(r){return r.json()}).then(function(j){
+  if(j&&j.need_adult&&ON_HUB&&!HA_MODE)setTimeout(function(){location.href="/kids"},1800);   // the grown-up check has run out: back to the kids' page, where it is asked again
+  return j})}
 function entityPayload(states,id){var st=states&&states[id];if(!st)return null;var m=st.attributes||{};
   if(!m.chunked)return JSON.parse(JSON.stringify(m));var n=Number(m.parts)||0,rev=m.revision,p=[];if(!n||!rev)return null;
   for(var i=1;i<=n;i++){var q=states[id+"_part_"+i],a=q&&q.attributes;if(!a||a.revision!==rev||Number(a.part)!==i||Number(a.parts)!==n||typeof a.payload!=="string")return null;p.push(a.payload)}

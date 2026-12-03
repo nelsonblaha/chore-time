@@ -59,6 +59,9 @@ def start(path, base, kids_file, state_for_display, issue_session):
         def display_client_ip(self):
             return "phone:" + self.kid
 
+        def caller(self):
+            return "phone"      # proved by its enrolled certificate; never a grown-up
+
         def do_GET(self):
             path = urlsplit(self.path).path
             if path == "/kids":

@@ -33,10 +33,13 @@ loginctl enable-linger $USER     # keep it running when you're logged out
 
 | Where | URL |
 |---|---|
-| Kids' tablet or Nest Hub Max | `http://<server>:8790/` (the Hub keeper casts it for you if `hubs` is configured) |
-| Grown-ups' phone | `http://<server>:8790/inspect`, or inside Home Assistant: copy `static/inspect.html` to `/config/www/chore-inspect.html` and run `tools/ha_iframe_view.py --page /local/chore-inspect.html --view chores` |
+| Kids' tablet or Nest Hub Max | `http://<server>:8790/` (the Hub keeper casts it for you if `hubs` is configured; a plain tablet's address goes in `access.allow`) |
+| Grown-ups' phone | inside Home Assistant (best: it knows who is signed in), or `http://<server>:8790/inspect` from a phone listed in `access.grown_up_devices`. For Home Assistant: copy `static/inspect.html` to `/config/www/chore-inspect.html` and run `tools/ha_iframe_view.py --page /local/chore-inspect.html --view chores` |
 | TV lock screen | cast automatically by the TV guard (`/tv`) |
 | Kitchen board | `http://<server>:8790/now` |
+
+The server answers only itself and the screens `house.json` names; see `access` in [configuration](configuration.md).
+The demo (`tools/demo.py`) is opened on the machine it runs on, so it needs none of this.
 
 Inside Home Assistant the parents' page talks to Chore Time through `input_text.chore_action`, so it works from anywhere your HA does, without exposing Chore Time itself.
 

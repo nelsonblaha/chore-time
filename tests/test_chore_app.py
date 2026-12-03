@@ -2718,6 +2718,145 @@ class AdultRoomPresence(Case):
         self.assertNotIn("adult_presence", demo["tv"]["tvs"]["livingroom"])
 
 
+class OnlyKnownCallers(Case):
+    """The port answers this machine and the screens the house names; a grown-up's name alone opens nothing."""
+    HUB = "127.0.0.2"
+    OTHER_HUB = "127.0.0.3"
+    STRANGER = "127.0.0.9"
+
+    def setUp(self):
+        super().setUp()
+        self.s.HUBS.clear()
+        self.s.HUBS.update({"room_hub": {"ip": self.HUB, "room": "den"}, "bed_hub": {"ip": self.OTHER_HUB, "room": "kids_bed"}})
+        self.s.LEAD_ADULT = "jordan"
+        self.s.ADULT_NOTIFY = {"jordan": ["notify.phone"], "casey": ["notify.phone2"]}
+        self.s.ADULT_AT.clear()
+        self.s.HOUSE.pop("access", None)
+        self.give = {"kid": "ava", "points": 3, "reason": "test", "by": "jordan"}
+
+    def stars(self):
+        return self.s.derive()["balance"].get("ava", 0)
+
+    def its_me(self, screen, who="jordan", purpose=None):
+        body = {"who": who, **({"purpose": purpose} if purpose else {})}
+        code, asked = self.app.post_from(screen, "/api/adult_request", body)
+        self.assertEqual(code, 200, asked)
+        self.assertTrue(self.s.resolve_phone_adult_request(asked["nonce"], True))
+        code, answer = self.app.post_from(screen, "/api/adult_status", {"nonce": asked["nonce"]})
+        self.assertEqual((code, answer["status"]), (200, "ok"))
+        return asked["nonce"]
+
+    def test_a_device_the_house_does_not_name_gets_nothing(self):
+        for path in ("/api/state", "/inspect", "/kids", "/", "/now", "/tv", "/packing", "/api/house_jobs", "/api/room_eye"):
+            code, body = self.app.get(path, source_ip=self.STRANGER)
+            self.assertEqual(code, 403, path)
+            self.assertEqual(list(body), ["error"], path)
+        before = self.stars()
+        for path, body in (("/api/adjust", self.give), ("/api/start", {"kid": "ava", "chore": "kitchen"}),
+                           ("/api/adult_request", {"who": "jordan"}), ("/api/log", [{"ev": "tap"}])):
+            self.assertEqual(self.app.post_from(self.STRANGER, path, body)[0], 403, path)
+        self.assertEqual(self.stars(), before)
+        self.assertEqual(self.s.derive()["active"], {})
+        self.assertNotEqual(self.app.get("/health", source_ip=self.STRANGER)[0], 403)   # status only, no family
+
+    def test_a_screen_shows_the_kids_page_but_a_grown_up_name_is_not_enough(self):
+        code, state = self.app.get("/api/state", source_ip=self.HUB)
+        self.assertEqual(code, 200)
+        self.assertEqual(self.app.post_from(self.HUB, "/api/start", {"kid": "ava", "chore": "kitchen"})[0], 200)
+        before = self.stars()
+        code, refused = self.app.post_from(self.HUB, "/api/adjust", self.give)
+        self.assertEqual((code, refused.get("need_adult")), (403, True))
+        self.assertEqual(self.stars(), before)
+
+    def test_its_me_on_the_phone_opens_that_screen_for_that_grown_up_only(self):
+        self.its_me(self.HUB)
+        before = self.stars()
+        self.assertEqual(self.app.post_from(self.HUB, "/api/adjust", self.give)[0], 200)
+        self.assertEqual(self.stars(), before + 3)
+        self.assertEqual(self.app.post_from(self.OTHER_HUB, "/api/adjust", self.give)[0], 403)          # another screen
+        self.assertEqual(self.app.post_from(self.HUB, "/api/adjust", dict(self.give, by="casey"))[0], 403)   # another name
+        self.assertEqual(self.app.post_from(self.STRANGER, "/api/adjust", self.give)[0], 403)
+        self.assertEqual(self.stars(), before + 3)
+
+    def test_the_grown_up_check_ends_when_the_kids_page_comes_back_or_time_runs_out(self):
+        nonce = self.its_me(self.HUB)
+        conn = http.client.HTTPConnection("127.0.0.1", self.app.httpd.server_address[1], timeout=10,
+                                          source_address=(self.HUB, 0))
+        conn.request("GET", "/kids")
+        self.assertEqual(conn.getresponse().status, 200)
+        conn.close()
+        self.assertEqual(self.app.post_from(self.HUB, "/api/adjust", self.give)[0], 403)
+        # asking the old answer again does not bring the grown-up back
+        self.assertEqual(self.app.post_from(self.HUB, "/api/adult_status", {"nonce": nonce})[0], 200)
+        self.assertEqual(self.app.post_from(self.HUB, "/api/adjust", self.give)[0], 403)
+        self.its_me(self.HUB)
+        self.s.ADULT_AT[self.HUB]["idle_until"] = time.time() - 1
+        self.assertEqual(self.app.post_from(self.HUB, "/api/adjust", self.give)[0], 403)
+        self.its_me(self.HUB)
+        self.s.ADULT_AT[self.HUB]["hard_until"] = time.time() - 1
+        self.assertEqual(self.app.post_from(self.HUB, "/api/adjust", self.give)[0], 403)
+
+    def test_a_check_asked_only_to_lock_a_tv_is_short(self):
+        self.its_me(self.HUB, purpose="lock")
+        row = self.s.ADULT_AT[self.HUB]
+        self.assertLessEqual(row["hard_until"] - time.time(), self.s.ADULT_AT_LOCK_S)
+        self.assertEqual(self.app.post_from(self.HUB, "/api/adjust", self.give)[0], 200)
+        self.assertLessEqual(row["idle_until"] - time.time(), self.s.ADULT_AT_LOCK_S)     # using it does not stretch it
+
+    def test_the_dashboard_relay_acts_only_for_the_signed_in_grown_up(self):
+        self.s.HA["user_adults"] = {"jordan-ha": "jordan"}
+        before = self.stars()
+        for user in ("tablet-kiosk", "None", ""):      # another account, an action with no account behind it
+            self.assertEqual(self.app.post("/api/adjust", self.give, {"X-HA-User": user})[0], 403, user)
+        self.assertEqual(self.stars(), before)
+        self.assertEqual(self.app.post("/api/adjust", self.give)[0], 200)      # this machine's own tools, no relay
+        self.assertEqual(self.app.post("/api/adjust", self.give, {"X-HA-User": "jordan-ha"})[0], 200)
+        self.assertEqual(self.app.post("/api/adjust", dict(self.give, by="casey"), {"X-HA-User": "jordan-ha"})[0], 403)
+        # a shared tablet's dashboard, after the grown-up answers "It's me" for it
+        code, asked = self.app.post("/api/adult_request", {"who": "casey"}, {"X-HA-User": "tablet-kiosk"})
+        self.s.resolve_phone_adult_request(asked["nonce"], True)
+        self.app.post("/api/adult_status", {"nonce": asked["nonce"]}, {"X-HA-User": "tablet-kiosk"})
+        self.assertEqual(self.app.post("/api/adjust", dict(self.give, by="casey"), {"X-HA-User": "tablet-kiosk"})[0], 200)
+        self.assertEqual(self.app.post("/api/adjust", dict(self.give, by="casey"), {"X-HA-User": "another-tablet"})[0], 403)
+
+    def test_observe_mode_answers_and_writes_down_what_it_would_refuse(self):
+        self.s.HOUSE["access"] = {"mode": "observe"}
+        self.s.GUARD.pop("access_refused", None)
+        self.assertEqual(self.app.get("/api/state", source_ip=self.STRANGER)[0], 200)
+        self.assertEqual(self.app.post_from(self.HUB, "/api/adjust", self.give)[0], 200)
+        seen = {(k[0], k[2], k[3]) for k in self.s.GUARD["access_refused"]}
+        self.assertEqual(seen, {(self.STRANGER, "/api/state", "unknown address"),
+                                (self.HUB, "/api/adjust", "grown-up not proven")})
+        rows = [json.loads(x) for x in self.s.ILOG.read_text().splitlines() if '"access"' in x]
+        rows = [r for r in rows if r.get("src") == "access"]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(r["enforced"] is False and "body" not in r for r in rows))
+        self.app.get("/api/state", source_ip=self.STRANGER)                       # asked again: counted, not logged again
+        self.assertEqual(sum(1 for x in self.s.ILOG.read_text().splitlines() if '"src": "access"' in x), 2)
+
+    def test_a_listed_address_is_let_in_like_a_screen_and_open_mode_is_the_old_behaviour(self):
+        self.s.HOUSE["access"] = {"allow": ["127.0.0.8/31"]}
+        self.assertEqual(self.app.get("/api/state", source_ip=self.STRANGER)[0], 200)
+        self.assertEqual(self.app.post_from(self.STRANGER, "/api/adjust", self.give)[0], 403)
+        self.assertEqual(self.app.get("/api/state", source_ip="127.0.0.7")[0], 403)
+        self.s.HOUSE["access"] = {"grown_up_devices": {"jordan": ["127.0.0.7"]}}     # Jordan's own phone
+        self.assertEqual(self.app.get("/api/state", source_ip="127.0.0.7")[0], 200)
+        self.assertEqual(self.app.post_from("127.0.0.7", "/api/adjust", self.give)[0], 200)
+        self.assertEqual(self.app.post_from("127.0.0.7", "/api/adjust", dict(self.give, by="casey"))[0], 403)
+        self.assertEqual(self.app.post_from(self.HUB, "/api/adjust", self.give)[0], 403)
+        self.s.HOUSE["access"] = {"mode": "open"}
+        self.assertEqual(self.app.post_from("127.0.0.6", "/api/adjust", self.give)[0], 200)
+
+    def test_a_restarting_home_assistant_does_not_replay_the_last_action(self):
+        step = self.s.relay_step
+        self.assertEqual(step(None, "A"), (False, "A"))                # what was there when we started
+        self.assertEqual(step("A", "unavailable"), (False, "A"))
+        self.assertEqual(step("A", "A"), (False, "A"))                 # it came back with the old value
+        self.assertEqual(step("A", "B"), (True, "B"))
+        self.assertEqual(step(None, "unavailable"), (False, None))     # started while it was down
+        self.assertEqual(step(None, "A"), (False, "A"))
+
+
 class VisitorDemoIsMadeUp(Case):
     """house.json demo_state: a visitor sees the made-up family. This house's state is never an input."""
 
