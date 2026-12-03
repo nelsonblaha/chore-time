@@ -25,7 +25,9 @@ sensor is re-sent at least every 30 s, so a consumer can expire it on its own cl
 Optional per robot: "dock_room", the room reported while docked or charging (otherwise unknown). "motion"
 ({motion sensor: robot room name}) and "motion_when" (the autopilot's status sensor): during an autopilot run a
 motion sensor turning on is the robot passing, and teaches its outline that room (confirmed a minute later).
-"radars" can add drawing geometry and distance entities; "audio" can add numeric sound-level changes. These and
+"radars" can add drawing geometry and distance entities; "audio" can add numeric sound-level changes; "energy"
+({entity: room}) adds levels that rise in a room while a moving robot is in it (a presence radar's energy number): the
+one outside source that may contradict the robot's own position, and what a jammed robot is last placed by. These and
 camera/PIR events are attributed to the robot only when the robot estimate is in that room and retained occupancy
 says the room is clear. The published `explains` map lets other automations suppress a false person hypothesis;
 `plan_x`, `plan_y`, `plan_source`, and `plan_at` place the robot on the drawing. Sensor/map pairs are written to the
@@ -86,7 +88,11 @@ WINDOW_S = 60       # evidence older than this is ignored (the same minute a pos
 HALF_S = 30         # evidence counts half as much every 30 s
 TRUTH_SLACK_S = 30  # evidence this close to a known-answer moment is graded against it
 PRIOR = {"map": (8, 10), "position": (6, 10), "motion": (6, 10), "camera": (7, 10),
-         "radar": (7, 10), "audio": (3, 10)}   # (hits, tries) before any data
+         "radar": (7, 10), "audio": (3, 10), "energy": (5, 10)}   # (hits, tries) before any data
+OWN = ("map", "position")   # the robot's own word, as against everything that watches it from outside
+LIVE_S = 30                 # a position that moved this recently is a live reading
+SUSPECT_WEIGHT = 0.25       # what its own word is still worth once its position stood still while it "cleaned"
+ENERGY_LEARN = 20           # quiet readings before a level's resting value is trusted
 LEARN_CONF = 0.7    # a fused estimate this sure teaches the room outlines
 PLAN_TTL = 15       # a direct plan-coordinate fix is intentionally short lived
 TRAIN_XY_TTL = 20   # pair sensor evidence only with a near-simultaneous robot-map position
@@ -450,6 +456,7 @@ class Locator:
         self.plan_why = {}      # vacuum -> why no drawing position was published this tick
         self.still = {}         # vacuum -> ((x, y), since): where its own position last moved from
         self.suspect = {}       # vacuum -> the still-since stamp of a position that stood still while "cleaning"
+        self.carry = {}         # vacuum -> (room, at, source): its last placing by something other than itself
         self.room_since = {}    # vacuum -> (the robot's own room report, since when it has read that)
         self.act = {}           # vacuum -> what the robot is doing this tick (state, suction, mop...): context for every sensor
         self.anchor = {}        # vacuum -> (fitted at, room outline model or None, learned cells it was fitted on)
@@ -833,11 +840,40 @@ class Locator:
             self.add(vac, entity, "audio", room, observed, reading=value,
                      location_source=loc.get("source"), corroborate_only=cfg.get("corroborate_only", False))
 
+    def energy(self, vac, rc, now, moving):
+        """A level that rises in a room while a moving robot is in it, such as a presence radar's energy number below
+        the point where it would report a person: "energy": {entity: room} or {entity: {"room": .., "rise": 4,
+        "baseline": 3}}. Unlike the sources that only explain what the robot's own position already says, this one
+        may contradict it: with the room clear of people, a rise well above the level's resting value is the robot.
+        The resting value is learned while the robot is not moving and the room is clear. A stopped robot raises
+        nothing, so this can say where it was last moving and never where it sits."""
+        for entity, spec in (rc.get("energy") or {}).items():
+            cfg = {"room": spec} if isinstance(spec, str) else spec
+            try:
+                value = float(self.g["ha_get"](entity, self.tok).get("state"))
+            except (TypeError, ValueError):
+                continue
+            room = cfg.get("room")
+            if not room or not self.room_empty(rc, room, now, cfg.get("occupancy_room")):
+                continue
+            rest = self.M.setdefault("_energy", {}).setdefault(entity, {"base": value, "n": 0})
+            if not moving:
+                rest["base"] = round(rest["base"] + (value - rest["base"]) * 0.05, 3)
+                rest["n"] = min(rest["n"] + 1, 100000)
+                if rest["n"] in (ENERGY_LEARN, 200, 2000):
+                    self.dirty = True
+                continue
+            base = float(cfg["baseline"]) if cfg.get("baseline") is not None else (
+                rest["base"] if rest["n"] >= ENERGY_LEARN else None)
+            if base is not None and value >= base + float(cfg.get("rise", max(3.0, base))):
+                self.add(vac, entity, "energy", room, now, reading=value)
+
     def gather(self, vac, rc, st, room_now, now, since=0, loc=None):
         """this tick's evidence from the robot, its map, the room sensors and the cameras"""
         out = st in ("cleaning",) + AWAY_STATES
         if not out:
             self.ev[vac] = []
+            self.energy(vac, rc, now, False)        # home and quiet: the moment to learn each level's resting value
             return
         if st == "cleaning" and room_now not in (None, "", "unknown", "unavailable"):
             self.add(vac, "map", "map", room_now, now)
@@ -877,11 +913,15 @@ class Locator:
         self.radar(vac, rc, loc or {}, now, moving)
         if moving:
             self.audio(vac, rc, loc or {}, now)
+        self.energy(vac, rc, now, moving)
         self.ev[vac] = [e for e in self.ev.get(vac) or [] if now - e["at"] <= WINDOW_S and e["at"] >= since]
-        # a known-answer moment: the robot's map room and its learned position agree right now
+        # a known-answer moment: the robot's map room and its learned position agree right now, and the position is
+        # a live one, having moved in the last half minute (a frozen position agreeing with its own stale room
+        # proves nothing, and must not mark down the sources that are right)
         m = [e for e in self.ev[vac] if e["src"] == "map" and e["at"] == now]
         p = [e for e in self.ev[vac] if e["src"] == "position" and e["at"] == now]
-        if m and p and m[0]["room"] == p[0]["room"]:
+        live = vac in self.still and now - self.still[vac][1] <= LIVE_S and vac not in self.suspect
+        if m and p and m[0]["room"] == p[0]["room"] and live:
             self.grade(vac, m[0]["room"], now, skip=("map", "position"))
 
     def fuse(self, vac, now):
@@ -893,6 +933,8 @@ class Locator:
             if e.get("corroborate_only") and e["room"] not in supported_rooms:
                 continue
             w = self.rel(vac, e["src"], e["kind"]) * 0.5 ** ((now - e["at"]) / HALF_S)
+            if e["kind"] in OWN and vac in self.suspect:
+                w *= SUSPECT_WEIGHT
             score[e["room"]] += w
             if w > top.get(e["room"], (0, None))[0]:
                 top[e["room"]] = (w, e["src"])
@@ -1159,11 +1201,28 @@ class Locator:
                     loc.update(room=room, source="fused", why="", observed_at=now)
                     loc.pop("held_since", None)
                 xy = self.xy.get(vac)
+                # (never from a suspect position: whatever placed the robot then, it is not at that spot)
                 if conf >= LEARN_CONF and xy and now - xy[1] <= LOCATE_S and src != "position" \
+                        and vac not in self.suspect \
                         and (src != "map" or settled) and now - self.learned.get(vac, 0) >= LEARN_S:
                     self.learned[vac] = now
                     self.learn(vac, *xy[0], room, proof=src != "map")
                     changed = True
+            # Something other than the robot placed it while its own position stood frozen: that is the last real
+            # sighting there will be once its motors stop (a stopped robot is invisible to the sensors that saw it
+            # move), so it is carried until the position moves again or the robot is home, never dropped.
+            if vac not in self.suspect or st in DOCK_STATES:
+                self.carry.pop(vac, None)
+            elif loc.get("source") == "fused" and loc.get("fused_from") not in OWN + (None,):
+                self.carry[vac] = (loc["room"], now, loc["fused_from"])
+            elif vac in self.carry and st not in MOVING_STATES:
+                held = self.carry[vac]
+                loc.update(room=held[0], source="carried", observed_at=now, carried_from=held[2], carried_since=held[1],
+                           confidence=min(loc.get("confidence") or 0.5, 0.5),
+                           why="its own position stopped moving %d min ago; last placed in %s by %s %d min ago, "
+                               "before it stopped" % ((now - self.still[vac][1]) // 60 if vac in self.still else 0,
+                                                      held[0], held[2], (now - held[1]) // 60))
+                loc.pop("held_since", None)
             if self.xy.get(vac) and now - self.xy[vac][1] <= POS_TTL:
                 loc["xy"] = self.xy[vac][0]
                 # The robot's own position may be exact, but the room read from it is our interpretation. Where
@@ -1243,6 +1302,7 @@ class Locator:
                  "plan_room": loc.get("plan_room"),
                  "still_s": loc.get("still_s"), "stalled": loc.get("stalled"),
                  "position_suspect": loc.get("position_suspect"),
+                 "carried_from": loc.get("carried_from"), "carried_since": loc.get("carried_since"),
                  "independent_confirmations": loc.get("independent_confirmations"), "disputed": loc.get("disputed"),
                  "corrections": ((self.M.get("_score") or {}).get(vac) or {}).get("corrections", 0),
                  "correction_misses": ((self.M.get("_score") or {}).get(vac) or {}).get("misses", 0),

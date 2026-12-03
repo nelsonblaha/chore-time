@@ -3351,6 +3351,7 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.ha[self.R] = lambda: {"state": "Kitchen"}
         t = 1000
         for i in range(6):
+            self.pos = (9100 + 300 * i, 10000)                # still Kitchen, and moving: a live position
             self.m["state"] = "off"
             self.tick(t); t += 16
             self.m["state"] = "on"                            # the hall sensor fires (a draft, a pet...)
@@ -3690,6 +3691,55 @@ class RobotLocatorFreshness(unittest.TestCase):
         row = json.loads((self.tmp / "robot-location-corrections.jsonl").read_text().splitlines()[-1])
         self.assertEqual((row["said"], row["believed"], row["position_suspect"], row["taught"]),
                          ("Den", "Kitchen", True, False))
+
+    def test_a_rising_level_places_a_robot_whose_position_froze_and_the_placing_is_carried_when_it_stops(self):
+        rc = self.g["HOUSE"]["robot_locator"]["robots"][self.V]
+        rc["energy"] = {"sensor.den_radar_energy": "Den"}
+        self.L = self.fresh()
+        self.L.room_empty = lambda *a, **k: True                  # nobody about
+        level = {"state": "3"}
+        self.ha["sensor.den_radar_energy"] = lambda: level
+        self.ha[self.R] = lambda: {"state": "Kitchen"}
+        self.vac = {"state": "docked", "last_changed": self.iso(100)}
+        for at in range(500, 900, 15):
+            self.tick(at)                                        # the level's resting value, learned while docked
+        self.assertEqual(round(self.L.M["_energy"]["sensor.den_radar_energy"]["base"]), 3)
+        self.vac = {"state": "cleaning", "last_changed": self.iso(990)}
+        self.pos = (10000, 10000)                                # learned Kitchen, and it will never move again
+        level["state"] = "14"                                    # ... while the Den's level says something is moving
+        s = self.tick(1020)
+        self.assertEqual(s["state"], "Kitchen")                  # its own live word still outweighs one level
+        for at in range(1040, 1260, 20):
+            s = self.tick(at)
+        self.assertEqual((s["state"], s["source"], s["fused_from"], s["position_suspect"]),
+                         ("Den", "fused", "sensor.den_radar_energy", True))
+        self.assertGreater(self.L.rel(self.V, "sensor.den_radar_energy", "energy"), 0.4)   # barely marked down for it
+        self.vac = {"state": "error", "last_changed": self.iso(1265)}
+        level["state"] = "3"                                     # the motors stop and the level falls back at once
+        for at in range(1270, 1500, 20):
+            s = self.tick(at)
+        self.assertEqual((s["state"], s["source"], s["carried_from"], s["confidence"]),
+                         ("Den", "carried", "sensor.den_radar_energy", 0.3))
+        self.assertIn("last placed in Den by sensor.den_radar_energy", s["why"])
+        self.vac = {"state": "docked", "last_changed": self.iso(1505)}
+        self.assertIsNone(self.tick(1510)["carried_from"])
+
+    def test_a_level_is_no_evidence_with_people_about_or_without_a_resting_value(self):
+        rc = self.g["HOUSE"]["robot_locator"]["robots"][self.V]
+        rc["energy"] = {"sensor.den_radar_energy": {"room": "Den"}}
+        self.L = self.fresh()
+        self.L.room_empty = lambda *a, **k: True
+        self.ha["sensor.den_radar_energy"] = lambda: {"state": "40"}
+        self.vac = {"state": "cleaning", "last_changed": self.iso(990)}
+        self.pos = (10000, 10000)
+        self.tick(1000)
+        self.assertEqual([e for e in self.L.ev[self.V] if e["kind"] == "energy"], [])     # no resting value learned
+        rc["energy"]["sensor.den_radar_energy"]["baseline"] = 3
+        self.tick(1020)
+        self.assertEqual(len([e for e in self.L.ev[self.V] if e["kind"] == "energy"]), 1)
+        self.L.room_empty = lambda *a, **k: False                 # somebody is in the Den
+        self.tick(1040)
+        self.assertEqual(len([e for e in self.L.ev[self.V] if e["kind"] == "energy"]), 1)
 
     def test_the_robots_room_teaches_only_once_it_has_settled(self):
         said = {"state": "Kitchen"}
