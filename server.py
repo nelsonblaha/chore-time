@@ -1407,7 +1407,7 @@ def certify_at(ch, slot):
 
 # Fields a grown-up can set on a chart chore from the parents' page (the full chore form). Only keys present in the
 # request change; an empty/false value removes the key so chores.json stays tidy.
-CHORE_FLAGS = ("once", "each_daily", "on_demand", "daylight", "dry", "adult_first")
+CHORE_FLAGS = ("once", "each_daily", "each_kid", "on_demand", "daylight", "dry", "adult_first")
 
 
 def chore_fields(ch, c):
@@ -1470,7 +1470,7 @@ def grocy_period(x, more):
     return {"period_type": "dynamic-regular", "period_days": max(1, days)} if float(x.get("cooldown_h") or 0) > 0 else {"period_type": "manually"}
 
 
-GROCY_EXTRA_KEYS = ("once", "each_daily", "on_demand", "daylight", "dry", "adult_first", "household", "from", "until", "after", "before", "est_minutes")
+GROCY_EXTRA_KEYS = ("once", "each_daily", "each_kid", "on_demand", "daylight", "dry", "adult_first", "household", "from", "until", "after", "before", "est_minutes")
 
 
 def grocy_chore_userfields(gid, x, more, new=False):
@@ -6102,14 +6102,23 @@ class H(BaseHTTPRequestHandler):
                 return self.send(409, {"error": physical_["error"]})
             if physical_:
                 extra["auto_verified"] = physical_["reason"]
+            report_points_ = bd["price"]
+            report_team_ = extra.get("team") or [b["kid"]]
+            if ch_.get("each_kid") and report_points_ is not None and len(report_team_) > 1:
+                # Some genuinely shared work pays the advertised price to every participant, rather than
+                # dividing one prize among them. Persist the deal on the report so balances, history and
+                # inspection remain correct even if the chore's configuration changes later.
+                per_kid_points_ = int(report_points_)
+                extra["split"] = {member_: per_kid_points_ for member_ in report_team_}
+                report_points_ = per_kid_points_ * len(report_team_)
             ev = append({"type": "report", "kid": b["kid"], "chore": b["chore"],
-                         "feeling": b.get("feeling"), "points": bd["price"], **extra})
+                         "feeling": b.get("feeling"), "points": report_points_, **extra})
             if physical_:
                 append({"type": "inspect", "ts": physical_["at"], "ref": ev["id"], "by": "vacuum",
-                        "ok": True, "points": int(bd["price"] or 0), "label": "", "trusted": True})
+                        "ok": True, "points": int(report_points_ or 0), "label": "", "trusted": True})
             elif ch_.get("trust") and not extra.get("partial"):   # a trusted job: the kid's word is the inspection
                 append({"type": "inspect", "ref": ev["id"], "by": "vacuum" if ch_.get("help_robot") else LEAD_ADULT,
-                        "ok": True, "points": int(bd["price"] or 0), "label": "", "trusted": True})
+                        "ok": True, "points": int(report_points_ or 0), "label": "", "trusted": True})
         elif p == "/api/spend":
             if b.get("kid") not in kids or b.get("reward") not in rewards:
                 return self.send(400, {"error": "unknown kid/reward"})

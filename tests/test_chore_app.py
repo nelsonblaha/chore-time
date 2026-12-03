@@ -5065,6 +5065,24 @@ class SoloJobs(Case):
         self.assertEqual(a.post("/api/team", {"kid": "ava", "chore": "kitchen", "partners": ["max"]})[0], 200)
 
 
+class EachKidTeamAwards(Case):
+    def test_advertised_points_are_paid_to_every_team_member(self):
+        c = base_config()
+        c["chores"].append({"id": "groceries", "name": "Put away groceries", "icon": "1f6d2",
+                            "points": 5, "cooldown_h": 0, "on_demand": True, "each_kid": True})
+        a = App(c)
+        self.assertEqual(a.post("/api/reopen", {"chore": "groceries", "by": "jordan"})[0], 200)
+        self.assertEqual(a.post("/api/team", {"kid": "ava", "chore": "groceries", "partners": ["max"]})[0], 200)
+        code, reply = a.post("/api/report", {"kid": "ava", "chore": "groceries", "feeling": "ok"})
+        self.assertEqual(code, 200, reply)
+        report = reply["event"]
+        self.assertEqual((report["points"], report["split"]), (10, {"ava": 5, "max": 5}))
+        self.assertEqual((reply["state"]["pending_points"]["ava"], reply["state"]["pending_points"]["max"]), (5, 5))
+        self.assertEqual(a.post("/api/inspect", {"ref": report["id"], "by": "jordan", "ok": True,
+                                                  "points": report["points"]})[0], 200)
+        self.assertEqual((a.state()["balance"]["ava"], a.state()["balance"]["max"]), (5, 5))
+
+
 class WindDown(Case):
     def test_only_rewards_with_an_evening_cutoff_close(self):
         c = base_config()
