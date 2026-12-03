@@ -194,6 +194,39 @@ class CoinFlipEligibilityTests(unittest.TestCase):
         self.assertEqual(stale, {"kids": ["ava", "max"], "scope": "home"})
 
 
+class DashboardFrameTool(unittest.TestCase):
+    """tools/ha_iframe_view.py: a framed page must be the page that was meant, as a browser would resolve it."""
+
+    def setUp(self):
+        sys.path.insert(0, str(REPO / "tools"))
+        import ha_iframe_view
+        self.t = ha_iframe_view
+
+    def test_a_bare_page_name_is_refused(self):
+        self.assertIn("must start with /", self.t.page_address_problem("chore-inspect.html"))
+        self.assertIn("/local/chore-inspect.html", self.t.page_address_problem("./chore-inspect.html"))
+        for good in ("/local/chore-inspect.html", "https://example.org/x.html", "http://10.0.0.2/x"):
+            self.assertIsNone(self.t.page_address_problem(good))
+
+    def test_the_page_is_fetched_where_a_browser_would_look_for_it(self):
+        asked = []
+        pages = {"http://ha.test:8123/local/page.html?v=3": (200, "text/html", "<html><title>Jobs</title></html>"),
+                 "http://ha.test:8123/den/page.html?v=3": (200, "text/html; charset=utf-8", "<home-assistant></home-assistant>"),
+                 "http://ha.test:8123/local/gone.html": (404, "", ""),
+                 "http://ha.test:8123/local/data.json": (200, "application/json", "{}")}
+        get = lambda url: (asked.append(url), pages[url])[1]
+        check = lambda url, board="den", view="jobs": self.t.frame_problem("http://ha.test:8123", board, view, url, get)
+        self.assertIsNone(check("/local/page.html?v=3"))
+        self.assertIn("is the Home Assistant app itself", check("page.html?v=3"))     # next to the dashboard: the app
+        self.assertEqual(asked[-1], "http://ha.test:8123/den/page.html?v=3")
+        self.assertIn("answers 404", check("/local/gone.html"))
+        self.assertIn("not a page", check("/local/data.json"))
+        self.assertIsNone(check("https://elsewhere.example/x.html"))                   # not ours to judge
+        self.assertEqual(self.t.frames({"views": [{"path": "jobs", "cards": [{"type": "iframe", "url": "/a"}]},
+                                                  {"cards": [{"type": "grid", "cards": [{"type": "iframe", "url": "b"}]}]}]}),
+                         [("jobs", "/a"), ("1", "b")])
+
+
 class StaticUiRegressions(unittest.TestCase):
     """Small wiring checks for browser-only failures the fake DOM cannot click through."""
 
@@ -201,6 +234,23 @@ class StaticUiRegressions(unittest.TestCase):
         html = (REPO / "static" / "inspect.html").read_text()
         self.assertIn("'#pending > .card:not([data-swap]):not([data-dr]):not([data-hub-placement])'", html)
         self.assertNotIn("'#pending .card:not([data-swap]):not([data-dr])'", html)
+
+    def test_a_job_that_belongs_to_another_house_says_so_on_the_grown_ups_page(self):
+        html = (REPO / "static" / "inspect.html").read_text()
+        fn = html[html.index("function houseTag(c){"):]
+        fn = fn[:fn.index("\n", fn.index("return x?"))]
+        script = 'var S={households:[{id:"home",name:"Our house"},{id:"gran",name:"Gran\u2019s house"}]};' + fn + \
+                 ';console.log(JSON.stringify([houseTag({household:"gran"}),houseTag({household:"home"}),houseTag({}),' \
+                 'houseTag({household:"any"}),houseTag({household:"gone"}),houseTag(null),' \
+                 '(S.households=[S.households[0]],houseTag({household:"gran"}))]))'
+        ran = subprocess.run(["node", "-e", script], text=True, capture_output=True)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(json.loads(ran.stdout), [" (Gran\u2019s house)", "", "", "", "", "", ""])
+        for where in ("esc((a.title||c.name)+houseTag(c))",                    # in progress
+                      "esc((z.title||c.name)+houseTag(c))",                    # partly done, saved for later
+                      "esc(c.name+houseTag(c))",                               # the job's own window
+                      "esc(r.chore_name+houseTag(choreOf(r.chore)))"):          # claimed done, waiting for inspection
+            self.assertIn(where, html)
 
     def test_two_hub_reset_ui_requires_a_continuous_helper_and_parent_placement_review(self):
         kids = (REPO / "static" / "kids.html").read_text()

@@ -274,6 +274,9 @@ function post(p,b,msg){if(!me){toast("Pick who you are first");return Promise.re
 function kidOf(id){return S.config.kids.find(function(k){return k.id===id})||{name:id}}
 function inspOf(id){return S.config.inspectors.find(function(k){return k.id===id})||{name:id}}
 function choreOf(id){return S.config.chores.find(function(k){return k.id===id})||{name:id}}
+/* a job that belongs to another house says so wherever a grown-up reads its name: "Clean the bedroom" is not a room here */
+function houseTag(c){var H=S.households||[],h=c&&c.household;if(!h||h==="any"||H.length<2||h===H[0].id)return"";
+  var x=H.find(function(y){return y.id===h});return x?" ("+x.name+")":""}
 function ago(ts){var s=S.now-ts;if(s<90)return"just now";if(s<5400)return Math.round(s/60)+" min ago";if(s<129600)return Math.round(s/3600)+" h ago";return Math.round(s/86400)+" d ago"}
 function feel(f){var x=(S.config.feelings||[]).find(function(y){return y.id===f});return x?E(x.icon):""}
 
@@ -402,7 +405,7 @@ function renderActJob(){var a=ACTJOB.kid?(S.active||{})[ACTJOB.kid]:null,r=ACTJO
   if(r)rows.push(["Reported",tm(r.ts)+' by '+esc(kidOf(r.kid).name)+(r.ask!=null?' · asks '+r.ask+' ⭐':'')+' · '+(r.status==="pending"?"waiting for you":r.status)]);
   rows.push(["Stars",split&&Object.keys(split).length?"deal: "+Object.keys(split).map(function(m){return esc(kidOf(m).name)+" "+split[m]}).join(" + "):(c.points==null?"you set them at inspection":c.points+" ⭐")]);
   if(c.desc)rows.push(["About",esc(c.desc)]);
-  var h='<h2 class="h2b">'+team.map(function(m){return E(kidOf(m).icon)}).join("")+' '+E(c.icon)+' '+esc(c.name)+'</h2><div id="actjobbox"><table style="width:100%;border-collapse:collapse">'+
+  var h='<h2 class="h2b">'+team.map(function(m){return E(kidOf(m).icon)}).join("")+' '+E(c.icon)+' '+esc(c.name+houseTag(c))+'</h2><div id="actjobbox"><table style="width:100%;border-collapse:collapse">'+
     rows.map(function(x){return '<tr><td class="mute" style="padding:4px 10px 4px 0;vertical-align:top;white-space:nowrap">'+x[0]+'</td><td style="padding:4px 0">'+x[1]+'</td></tr>'}).join("")+'</table>';
   if(EV&&EV.chores.indexOf(cid)>=0){
     var start=a?a.ts:(r.started||r.ts-3600),pt=Math.max.apply(null,team.map(function(m){return (EV.printed||{})[m]||0})),printed=pt>=start-60,L=EV.last&&EV.last.ts>=start-60?EV.last:null,
@@ -586,7 +589,7 @@ function render(){
     var tn=team?team.map(function(x){return kidOf(x).name}).join(" + "):k.name,EACH=!!choreOf(r.chore).each_kid;
     if(r.partial)took=' <span class="tag" style="background:#ede7f6;color:#4527a0">🙋 partly done — full job is '+(r.full_price==null?'?':r.full_price)+'⭐; it stays available</span>'+(r.worked?' · worked '+Math.round(r.worked/60)+' min':'');
     var split=team?' <span class="tag">👥 '+(r.split&&Object.keys(r.split).length?'deal: '+Object.keys(r.split).map(function(m){return kidOf(m).name+" "+r.split[m]}).join(", ")+', rest to the others':'shared equally')+'</span> <a href="#" data-split="'+r.id+'">edit split</a>':'';
-    ph+='<div class="card" data-r="'+r.id+'"'+(r.priority?' style="border:3px solid #f5b400"':'')+'><div class="row"><span class="big">'+(team?team.map(function(x){return E(kidOf(x).icon)}).join(""):E(k.icon))+E(r.chore_icon)+'</span><div><b>'+esc(tn)+'</b>'+split+' · '+esc(r.chore_name)+' '+feel(r.feeling)+(r.priority?' <span class="tag bonus">⭐ check this first</span>':'')+'<div class="mute">'+ago(r.ts)+took+(fixed?' · worth '+(EACH&&team?((r.split&&r.split[team[0]]!=null?r.split[team[0]]:r.points)+' each'):r.points):' · you set the points')+'</div></div></div>'+
+    ph+='<div class="card" data-r="'+r.id+'"'+(r.priority?' style="border:3px solid #f5b400"':'')+'><div class="row"><span class="big">'+(team?team.map(function(x){return E(kidOf(x).icon)}).join(""):E(k.icon))+E(r.chore_icon)+'</span><div><b>'+esc(tn)+'</b>'+split+' · '+esc(r.chore_name+houseTag(choreOf(r.chore)))+' '+feel(r.feeling)+(r.priority?' <span class="tag bonus">⭐ check this first</span>':'')+'<div class="mute">'+ago(r.ts)+took+(fixed?' · worth '+(EACH&&team?((r.split&&r.split[team[0]]!=null?r.split[team[0]]:r.points)+' each'):r.points):' · you set the points')+'</div></div></div>'+
       (other?'<div class="row" style="margin-top:8px"><input class="lbl" placeholder="What did they do?" value="'+esc(r.note?r.note.charAt(0)+r.note.slice(1).toLowerCase():"")+'" style="flex:1"></div>':'')+
       (S.envelope&&S.envelope.chores.indexOf(r.chore)>=0?'<div class="tag '+(r.delivered?'clean':'warn')+'" style="margin-top:6px">'+(r.delivered?'📬 Kid says the loose letter and printed, stamped envelope were brought for inspection. Keep them separate until you approve.':'✉️ The loose letter and printed, stamped envelope have not been brought for inspection yet.')+'</div>':'')+
       (r.document_pages?'<div class="card" style="margin-top:8px;background:#e3f2fd"><b>📄 Verify this is a useful school paper</b><div class="mute">'+esc(r.document_title||"School paper")+' · '+r.document_pages.length+' page'+(r.document_pages.length===1?'':'s')+'</div><div class="row" style="margin-top:8px"><button class="ok" type="button" data-doc-pages="'+esc(JSON.stringify(r.document_pages))+'" data-doc-title="'+esc(r.document_title||"School paper")+'">Preview</button></div></div>':'')+
@@ -810,7 +813,7 @@ function render(){
   Object.keys(AC).forEach(function(k){var a=AC[k],team=a.team||[k],key=a.chore+":"+team.join(",");if(seenA[key])return;seenA[key]=1;
     if(a.chore==="get_dressed"&&(S.dress||{}).on)return;   // shown in the "Put on clothes!" card below
     var c=choreOf(a.chore),T=((S.typical||{})[a.chore]||{}).minutes||c.est_minutes,R=(S.records||{})[team.length>1?a.chore+"@"+team.length:a.chore];
-    ah+='<div class="card actcard" data-act="'+k+'" style="cursor:pointer"><div class="row"><span class="big">'+team.map(function(x){return E(kidOf(x).icon)}).join("")+E(c.icon)+'</span><div style="flex:1"><b>'+team.map(function(x){return esc(kidOf(x).name)}).join(" + ")+'</b> · '+esc(a.title||c.name)+
+    ah+='<div class="card actcard" data-act="'+k+'" style="cursor:pointer"><div class="row"><span class="big">'+team.map(function(x){return E(kidOf(x).icon)}).join("")+E(c.icon)+'</span><div style="flex:1"><b>'+team.map(function(x){return esc(kidOf(x).name)}).join(" + ")+'</b> · '+esc((a.title||c.name)+houseTag(c))+
       (a.round?' <span class="tag">round '+a.round+'</span>':'')+(S.envelope&&S.envelope.chores.indexOf(a.chore)>=0?(function(){var pt=Math.max.apply(null,team.map(function(m){return (S.envelope.printed||{})[m]||0}));
         return pt>=a.ts?' <span class="tag clean">🖨️ envelope printed '+new Date(pt*1000).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"})+'</span> <span class="tag warn">✉️ not handed over yet</span>':' <span class="tag warn">✍️ writing · envelope not printed yet</span>'})():'')+(a.split&&Object.keys(a.split).length?' <span class="tag">deal: '+Object.keys(a.split).map(function(m){return esc(kidOf(m).name)+" "+a.split[m]}).join(", ")+'</span>':'')+
       '<div class="mute">'+(a.notimer?'timer off':'⏱ <span class="cdu2" data-since="'+a.ts+'"></span>')+' · expected ~'+Math.round(expectFor(S,team[0],a.chore,team))+' min'+
@@ -841,12 +844,12 @@ function render(){
   document.querySelectorAll("#actbox .actcard").forEach(function(n){n.onclick=function(){ACTJOB={kid:n.dataset.act};openPM("actjob")}});
   var PZ=S.paused_all||[],pz="";
   PZ.forEach(function(z,i){var k=z.kid,c=choreOf(z.chore),tm=(z.team||[k]).map(function(x){return E(kidOf(x).icon)+" "+esc(kidOf(x).name)}).join(" + ");
-    pz+='<div class="card"><div class="row"><span class="big">'+E(c.icon)+'</span><div><b>'+tm+'</b> · '+esc(z.title||c.name)+' <span class="tag">⏸ partly done</span><div class="mute">saved '+ago(z.ts)+(z.notimer?'':' · worked '+Math.round(z.elapsed/60)+' min')+' · held until completed or explicitly ended</div></div></div>'+
+    pz+='<div class="card"><div class="row"><span class="big">'+E(c.icon)+'</span><div><b>'+tm+'</b> · '+esc((z.title||c.name)+houseTag(c))+' <span class="tag">⏸ partly done</span><div class="mute">saved '+ago(z.ts)+(z.notimer?'':' · worked '+Math.round(z.elapsed/60)+' min')+' · held until completed or explicitly ended</div></div></div>'+
       '<div class="row" style="margin-top:6px"><button data-pzp="'+i+'">Give partial points…</button><button data-pzr="'+i+'">Release (anyone can do it)</button>'.replace(/<button data-pzr.*$/,c.shared?'':'$&')+'<button class="no" data-pzx="'+i+'">🛑 They abandoned it</button></div></div>'});
   $("pzbox").innerHTML=pz?'<h2 class="h2b">⏸ Partly done — saved for later</h2>'+pz:'';
   document.querySelectorAll("[data-pzr]").forEach(function(b){b.onclick=function(){var z=PZ[+b.dataset.pzr];if(confirm("Release it? Anyone can then do this chore."))post("/api/release",{kid:z.kid,chore:z.chore,hold_id:z.id},"Released")}});
   document.querySelectorAll("[data-pzx]").forEach(function(b){b.onclick=function(){var z=PZ[+b.dataset.pzx],k=z.kid;
-    if(confirm("Cancel "+(z.title||choreOf(z.chore).name)+" for "+(z.team||[k]).map(function(m){return kidOf(m).name}).join(" + ")+"? No stars; it's gone from their screens."))
+    if(confirm("Cancel "+(z.title||choreOf(z.chore).name)+houseTag(choreOf(z.chore))+" for "+(z.team||[k]).map(function(m){return kidOf(m).name}).join(" + ")+"? No stars; it's gone from their screens."))
       post("/api/abandon",{kid:k,chore:z.chore,hold_id:z.id,paused:true},"Cancelled: abandoned")}});
   document.querySelectorAll("[data-pzp]").forEach(function(b){b.onclick=function(){var z=PZ[+b.dataset.pzp],k=z.kid,v=prompt("Partial points for "+kidOf(k).name+" ("+choreOf(z.chore).name+")?","1");if(!v)return;
     post("/api/adjust",{kid:k,points:+v,reason:"partly did "+choreOf(z.chore).name},"+"+v+" for "+kidOf(k).name)}});
