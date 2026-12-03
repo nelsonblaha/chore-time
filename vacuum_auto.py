@@ -192,8 +192,9 @@ def configure(v):
     UNTIDY_BLOCKS, SMART = bool(v.get("untidy_blocks")), v.get("smart_mode")
     global ROOM_LEVEL_REQUESTS
     ROOM_LEVEL_REQUESTS = bool(v.get("room_level_requests"))
-    global EVENING_HOLD
+    global EVENING_HOLD, HOLD
     EVENING_HOLD = dict(v.get("evening_hold") or {})
+    HOLD = dict(v.get("hold") or {})
     global LOCATOR_SENSOR
     LOCATOR_SENSOR = v.get("locator_sensor") or ROUTE_EVIDENCE_SENSOR   # where the robot is believed to be, for the words
 
@@ -230,6 +231,7 @@ VOICE = None          # optional robot voice-volume number: 0 at night, daytime 
 NIGHT = (20, 7)       # night hours: quietest suction, robot voice off
 LOCATOR_SENSOR = None  # the live locator's sensor (room, source, confidence): names the room in a fault sentence
 EVENING_HOLD = {}     # {"when": entity, "sun": "sun.sun", "from": "12:00", "until": "23:00", "why": words}
+HOLD = {}             # {"why": words}: the autopilot starts nothing by itself until this is taken out again
 
 
 def epoch(s):
@@ -2724,12 +2726,21 @@ class Pilot:
                              until=evening[0] if evening else None)
                 if evening:
                     info["evening_hold_until"] = evening[0]
+                # vacuum.hold {"why": ...}: a standing hold, set and lifted by hand in the config. Like the evening
+                # hold it stops only what the autopilot would start by itself; the status says why in those words.
+                standing = str(HOLD["why"]) if HOLD.get("why") else None
+                info["hold"] = standing
+                if bool(standing) != bool(D.get("standing_hold")):
+                    D["standing_hold"] = bool(standing)
+                    self.log("hold" if standing else "hold_lifted", why=standing)
                 if not rooms:
                     info.setdefault("why", "nothing due: every room is cleaned, blocked or not asked for")
                 elif not ok_robot and vs in ("cleaning", "returning", "paused"):
                     info["why"] = self.by_hand(vs, room)
                 elif not ok_robot:
                     info["why"] = "not starting: the robot is %s%s" % (vs, ", charging" if vs == "docked" else "")
+                elif standing:
+                    info["why"] = "held: " + standing
                 elif evening:
                     info["why"] = "waiting until %s: %s" % (hm(evening[0]), evening[1])
                 elif held:

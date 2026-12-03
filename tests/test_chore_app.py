@@ -2875,6 +2875,24 @@ class Vacuum(unittest.TestCase):
         self.assertIn(va.CLEAN_SCRIPT, self.tick())                       # the hold is over: the vacant floor is cleaned
         self.assertFalse(self.p.D["evening_hold"])
 
+    def test_a_standing_hold_starts_nothing_and_says_why_until_it_is_taken_out(self):
+        va = self.va
+        self.addCleanup(setattr, va, "HOLD", {})
+        va.HOLD = {"why": "the robot left the room it was sent to; waiting for a grown-up to look"}
+        self.S("binary_sensor.upstairs_motion_last_30_minutes", "off")
+        self.p.D["visits"]["Living Room"] = self.now[0] - 4 * 86400      # overdue, and the floor has been empty
+        self.assertNotIn(va.CLEAN_SCRIPT, self.tick())
+        shown = [a[2] for a in self.posts if a[0] == va.PUBLISH][-1]
+        self.assertEqual(shown["why"], "held: the robot left the room it was sent to; waiting for a grown-up to look")
+        self.assertEqual((shown["hold"], self.p.D["phase"], self.p.D["last_event"]["action"]),
+                         (va.HOLD["why"], "idle", "hold"))
+        pressed = self.p.button_request({"gesture": "double", "rooms": ["Kitchen"], "request_id": "now-2"})
+        self.assertEqual(pressed["action"], "clean_now_queued")          # a person's clean now is their word
+        self.p.D["manual_queue"].clear()
+        va.HOLD = {}
+        self.assertIn(va.CLEAN_SCRIPT, self.tick())                       # lifted: the vacant floor is cleaned
+        self.assertEqual(self.p.D["standing_hold"], False)
+
     def test_the_rooms_the_robot_really_crosses_are_learned_and_can_hold_a_room(self):
         va, p = self.va, self.p
         self.addCleanup(setattr, va, "LOCATOR_SENSOR", va.LOCATOR_SENSOR)
