@@ -2827,6 +2827,9 @@ class VisitorDemoIsMadeUp(Case):
         self.assertNotIn("quinn", text.lower())
         self.assertNotIn("calendar", state)
         self.assertGreater(state["demo_now"], time.time() - 300)
+        # A house that shows this demo to visitors lists its part sensors one by one, so the count is part of the
+        # contract: a demo that grows past four parts goes blank for them until somebody lists the fifth.
+        self.assertLessEqual(len(self.s.chunked_state_payload(state)[1]), 4)
 
 
 class FinishTheShow(Case):
