@@ -382,7 +382,10 @@ var HA_MODE=location.pathname.indexOf("/local/")===0,PACK_TEST=HA_MODE&&/[?&]pac
     LOCKED=HA_MODE&&/[?&]kid=[a-z]/.test(location.search),
     LOCK_KID=LOCKED?(location.search.match(/[?&]kid=([a-z]+)/)||[])[1]:null;
 var KID_TOKEN={};
-function hubHeartbeat(){if(HA_MODE||SANDBOX!=null||!S||!S.display||S.display.kind!=="hub")return;var active=kid&&KID_TOKEN[kid];api("/api/hub_heartbeat",active?{kid:kid,kid_session:active}:{kid:null}).catch(function(){})}
+/* which screen this is comes only with a fetched state; an answer to a button press carries none, and while a window
+   is open that answer is the state in hand. The screen has not changed, so the last one known still holds. */
+var HUB_DISPLAY=null;
+function hubHeartbeat(){if(S&&S.display)HUB_DISPLAY=S.display;if(HA_MODE||SANDBOX!=null||!S||!HUB_DISPLAY||HUB_DISPLAY.kind!=="hub")return;var active=kid&&KID_TOKEN[kid];api("/api/hub_heartbeat",active?{kid:kid,kid_session:active}:{kid:null}).catch(function(){})}
 function leaveHubForeground(next){kid=null;if(HA_MODE||SANDBOX!=null){next();return}api("/api/hub_heartbeat",{kid:null}).then(next).catch(next)}
 if(!HA_MODE)setInterval(hubHeartbeat,2000);
 function packingTestState(a){if(!PACK_TEST||!a.packing_game)return a;var id="packing_test",now=Date.now()/1000;

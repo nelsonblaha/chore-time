@@ -267,6 +267,17 @@ class StaticUiRegressions(unittest.TestCase):
         kids = (REPO / "static" / "kids.html").read_text()
         self.assertIn('api("/api/hub_heartbeat",active?{kid:kid,kid_session:active}:{kid:null})', kids)
         self.assertIn("renderKid();poke();hubHeartbeat()", kids)
+        # an answer to a button press carries no display, and must not stop the heartbeat while its window is open
+        beat = kids[kids.index("var HUB_DISPLAY=null;"):]
+        beat = beat[:beat.index("\n", beat.index("function hubHeartbeat()"))]
+        script = "var HA_MODE=false,SANDBOX=null,kid=null,KID_TOKEN={},sent=0,S={display:{kind:'hub'}};" \
+                 "function api(){sent++;return {catch:function(){}}}" + beat + \
+                 ";hubHeartbeat();S={display:null};hubHeartbeat();S={};hubHeartbeat();var hub=sent;" \
+                 "HUB_DISPLAY=null;S={display:{kind:'tv'}};hubHeartbeat();S={display:null};hubHeartbeat();" \
+                 "console.log(JSON.stringify([hub,sent]))"
+        ran = subprocess.run(["node", "-e", script], text=True, capture_output=True)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(json.loads(ran.stdout), [3, 3])
         self.assertIn('$("pick").classList.add("on");render();hubHeartbeat()', kids)
         self.assertIn("if(HA_MODE||SANDBOX!=null", kids)
         self.assertIn('leaveHubForeground(function(){api("/api/exit",{})})', kids)
@@ -781,6 +792,30 @@ class PackingRewardGateTests(unittest.TestCase):
                                                       "packing_game": {"activated": False}}))
         packing = self.app.state()["packing_game"]
         self.assertTrue(self.app.s.kid_workflow_open({"active": {}, "packing_game": packing}))
+
+    def test_a_purchase_waiting_on_a_grown_up_keeps_the_hub_workflow_open(self):
+        s, base, now = self.app.s, {"active": {}, "packing_game": {"activated": False}}, time.time()
+        saved = dict(s.ADULT_REQ)
+        try:
+            s.ADULT_REQ.clear()
+            ask = lambda **row: s.ADULT_REQ.update(n1=dict({"purpose": "reward", "kid": "ava", "reward": "vr"}, **row))
+            ask(status="pending", ts=now - 60)
+            self.assertTrue(s.kid_workflow_open(base))                 # still waiting for the answer
+            ask(status="ok", ts=now - 200)
+            self.assertTrue(s.kid_workflow_open(base))                 # allowed, not yet spent
+            ask(status="ok", ts=now - 200, used=True)
+            self.assertFalse(s.kid_workflow_open(base))                # spent: nothing is waiting
+            ask(status="ok", ts=now - s.REWARD_YES_GOOD_S - 5)
+            self.assertFalse(s.kid_workflow_open(base))                # the yes has run out
+            ask(status="pending", ts=now - s.ADULT_REQUEST_TTL_S - 5)
+            self.assertFalse(s.kid_workflow_open(base))
+            ask(status="no", ts=now - 5)
+            self.assertFalse(s.kid_workflow_open(base))
+            s.ADULT_REQ["n1"] = {"purpose": "login", "status": "pending", "ts": now - 5}
+            self.assertFalse(s.kid_workflow_open(base))                # a grown-up's own sign-in is not a child waiting
+        finally:
+            s.ADULT_REQ.clear()
+            s.ADULT_REQ.update(saved)
 
     def test_authenticated_adult_has_progress_without_a_star_balance_or_fake_interaction_clock(self):
         a = self.app

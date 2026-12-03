@@ -801,9 +801,28 @@ def packing_chore_gate(state, kid, chore_id):
             "allowed_chores": sorted(x for x in allowed if x)}
 
 
+REWARD_YES_GOOD_S = 300   # how long an unused grown-up's yes can still be spent
+
+
+def reward_request_open(now=None):
+    """A child asked a grown-up to allow a purchase and it is not finished: still waiting for the answer, or
+    allowed and not yet spent. Their stars and the grown-up's yes are both waiting on that screen."""
+    now = time.time() if now is None else now
+    for r in list(ADULT_REQ.values()):
+        if r.get("purpose") != "reward":
+            continue
+        age = now - float(r.get("ts") or 0)
+        if (r.get("status") == "pending" and age < ADULT_REQUEST_TTL_S) or \
+                (r.get("status") == "ok" and not r.get("used") and age < REWARD_YES_GOOD_S):
+            return True
+    return False
+
+
 def kid_workflow_open(state):
-    """A child is actively using the chore flow, so a dismissed Hub should return promptly."""
-    if state.get("active"):
+    """A child is actively using the chore flow, so a dismissed Hub should return promptly. A display that
+    drops out while a purchase waits for a grown-up, or just after the yes, must come back by itself: the yes
+    only lasts a few minutes and the child can do nothing about a blank screen."""
+    if state.get("active") or reward_request_open():
         return True
     game = state.get("packing_game") or {}
     if not game.get("activated"):
@@ -6072,7 +6091,7 @@ class H(BaseHTTPRequestHandler):
             # unused approval so the child can finish the purchase.
             approved_ = next((n for n, r in ADULT_REQ.items() if r.get("purpose") == "reward"
                               and r.get("status") == "ok" and not r.get("used") and r.get("kid") == kid_
-                              and r.get("reward") == rid_ and time.time() - r["ts"] < 300), None)
+                              and r.get("reward") == rid_ and time.time() - r["ts"] < REWARD_YES_GOOD_S), None)
             if approved_:
                 return self.send(200, {"ok": True, "nonce": approved_})
             old_ = next((n for n, r in ADULT_REQ.items() if r.get("purpose") == "reward"
