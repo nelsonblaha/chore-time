@@ -1050,20 +1050,31 @@ class Locator:
             believed = self.believed.get(vac) or {}
             stayed = bool(mark and mark[1] <= at and xy[0] and now - xy[1] <= POS_TTL
                           and self.g["ha_get"](vac, self.tok).get("state") not in MOVING_STATES)
-            if xy[0] and abs(xy[1] - at) <= TRUTH_SLACK_S:
-                self.correct(vac, *xy[0], t["room"], believed.get("room"), at)
+            # A position that stood still while the robot "cleaned" is not where the robot is: the person's word then
+            # proves the POSITION wrong, and teaching that spot the room they named would be learning a falsehood.
+            frozen = vac in self.suspect
+            taught = None
+            if frozen:
+                pass
+            elif xy[0] and abs(xy[1] - at) <= TRUTH_SLACK_S:
+                taught = xy[0]
             elif stayed:                      # reported late, but the robot has not moved since before it was seen
-                self.correct(vac, *mark[0], t["room"], believed.get("room"), at)
+                taught = mark[0]
+            if taught:
+                self.correct(vac, *taught, t["room"], believed.get("room"), at)
             self.add(vac, "person", "person", t["room"], now if stayed else at)
             # every correction is kept with what the locator believed: a miss is a training case, not an average
             row = {"t": round(at, 3), "reported_at": round(now, 3), "robot": vac, "said": t["room"], "by": t.get("by"),
                    "believed": believed.get("room"), "source": believed.get("source"),
                    "confidence": believed.get("confidence"), "believed_at": believed.get("at"),
                    "map_xy": list(xy[0]) if xy[0] else None, "robot_stayed_put": stayed,
+                   "position_suspect": frozen, "taught": bool(taught),
                    "miss": believed.get("room") not in (None, "unknown", t["room"])}
             score = self.M.setdefault("_score", {}).setdefault(vac, {"corrections": 0, "misses": 0})
             score["corrections"] += 1
             score["misses"] += 1 if row["miss"] else 0
+            if row["miss"] and frozen:
+                score["frozen_position"] = score.get("frozen_position", 0) + 1
             score["last"] = row
             try:
                 with self.corrections_path.open("a", encoding="utf-8") as out:
@@ -1235,6 +1246,7 @@ class Locator:
                  "independent_confirmations": loc.get("independent_confirmations"), "disputed": loc.get("disputed"),
                  "corrections": ((self.M.get("_score") or {}).get(vac) or {}).get("corrections", 0),
                  "correction_misses": ((self.M.get("_score") or {}).get(vac) or {}).get("misses", 0),
+                 "correction_frozen_position": ((self.M.get("_score") or {}).get(vac) or {}).get("frozen_position", 0),
                  "reliability": {k: round((v[0] + 1) / (v[1] + 2), 2) for k, v in ((self.M.get("_rel") or {}).get(vac) or {}).items()},
                  "learned_cells": len(cells), "learned_points": sum(sum(c.values()) for c in cells.values())}
         sig = json.dumps([loc["room"], {k: v for k, v in attrs.items() if k not in STAMPS}], sort_keys=True, default=str)

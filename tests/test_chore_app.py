@@ -3673,6 +3673,24 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.vac = {"state": "returning", "last_changed": self.iso(1215)}  # it moves again: a live reading once more
         self.assertIsNone(self.tick(1240)["position_suspect"])
 
+    def test_a_correction_of_a_frozen_position_blames_the_position_not_the_map(self):
+        self.g["LOCATOR_TRUTH"] = []
+        self.ha[self.R] = lambda: {"state": "Kitchen"}
+        self.pos = (10000, 10000)
+        self.vac = {"state": "cleaning", "last_changed": self.iso(900)}
+        for at in range(1000, 1200, 20):
+            self.tick(at)                                        # "cleaning" for minutes without its position moving
+        self.vac = {"state": "error", "last_changed": self.iso(1205)}
+        self.tick(1210)
+        before = dict(self.L.M[self.V][self.L.cell(10000, 10000)])
+        self.g["LOCATOR_TRUTH"].append({"vacuum": self.V, "room": "Den", "at": 1215, "by": "jordan"})
+        s = self.tick(1220)
+        self.assertEqual(self.L.M[self.V][self.L.cell(10000, 10000)], before)        # the kitchen floor is still kitchen
+        self.assertEqual((s["corrections"], s["correction_misses"], s["correction_frozen_position"]), (1, 1, 1))
+        row = json.loads((self.tmp / "robot-location-corrections.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((row["said"], row["believed"], row["position_suspect"], row["taught"]),
+                         ("Den", "Kitchen", True, False))
+
     def test_the_robots_room_teaches_only_once_it_has_settled(self):
         said = {"state": "Kitchen"}
         self.ha[self.R] = lambda: said
