@@ -246,6 +246,17 @@ def hash_text(text):
     return hashlib.sha1(text.encode()).hexdigest()[:12]
 
 
+def fit_summary(model):
+    """What is published about a fit: how well it holds, and the rooms it rests on."""
+    if not model:
+        return None
+    info = {key: model[key] for key in ("samples", "rms", "within", "inside", "covered", "dock_error", "scale", "turn")
+            if model.get(key) is not None}
+    if model.get("rooms"):
+        info["rooms"] = sorted(model["rooms"])
+    return info
+
+
 def shape_list(shape):
     """A room on the drawing as a list of outlines: one box or outline, or a list of them (a hall drawn in two parts)."""
     one = shape_points(shape)
@@ -1021,11 +1032,7 @@ class Locator:
             self.plan_why[vac] = why
             return None
         self.plan_room[vac] = self.drawn_room(vac, px, py)
-        info = {key: model[key] for key in ("samples", "rms", "within", "inside", "covered", "dock_error", "scale", "turn")
-                if model.get(key) is not None}
-        if model.get("rooms"):
-            info["rooms"] = sorted(model["rooms"])
-        return px, py, source, xy[1], info
+        return px, py, source, xy[1], fit_summary(model)
 
     def corrections(self, now):
         """a person said where the robot really is (POST /api/robot_seen): the best answer there is"""
@@ -1189,7 +1196,8 @@ class Locator:
             plan = self.plan_position(vac, final_room, now) if final_room != "unknown" else None
             dock = shape_xy(rc.get("dock"))
             if st in DOCK_STATES and dock:
-                plan = (dock[0], dock[1], "dock", now, None)       # on its dock it is where the dock is drawn
+                # on its dock it is where the dock is drawn; a quiet moment to keep the fit current, and to show it
+                plan = (dock[0], dock[1], "dock", now, fit_summary(self.anchor_model(vac, now)))
                 self.plan_room[vac] = self.drawn_room(vac, *dock)
             if plan:
                 loc.update(plan_x=round(plan[0], 2), plan_y=round(plan[1], 2), plan_source=plan[2],

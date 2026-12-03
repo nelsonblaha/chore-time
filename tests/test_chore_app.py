@@ -3578,6 +3578,7 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.assertEqual((s["state"], s["plan_x"], s["plan_y"], s["plan_source"], s["plan_room"]),
                          ("Hall", 120, 40, "dock", "Hall"))
         self.assertEqual(self.L.M["_dock"][self.V][:2], [25500, 25500])
+        self.assertIsNone(s["plan_model"])                                          # one room drawn: no fit to show
         self.pos = (1, 1)
         self.tick(1100)
         self.assertEqual(self.L.M["_dock"][self.V][:2], [25500, 25500])             # asked once a day, not every tick
