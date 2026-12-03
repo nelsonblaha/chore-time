@@ -61,6 +61,8 @@ DISPATCH = None       # house.json dispatch_script: HA's one serial start/map/re
 SUMMON = None         # house.json summon {x, y, name}: the spot the robot is called to for a grown-up to service it
 SUMMON_ARRIVE_S = 900
 SUMMON_START_S = 120
+SUMMON_NEAR_MM = 1500      # stopped this close to the spot = it got there
+SUMMON_PLACE_S = 90        # how long to wait, once it has stopped, for a fresh position to judge that by
 HELD_REQUESTS = {}    # house.json held_requests {request id: why}: a queued clean kept aside until someone decides
 PIN_SETTLE_S = 90     # no dispatch this soon after the robot was asked to load its map
 PIN_BACKOFF_S = (30 * 60, 2 * 3600, 8 * 3600, 24 * 3600)   # between map loads that did not take
@@ -190,7 +192,8 @@ def configure(v):
     global HELD_REQUESTS, DISPATCH, SUMMON
     spot = v.get("summon") or {}
     try:
-        SUMMON = {"x": int(spot["x"]), "y": int(spot["y"]), "name": str(spot.get("name") or "the service spot")}
+        SUMMON = {"x": int(spot["x"]), "y": int(spot["y"]), "name": str(spot.get("name") or "the service spot"),
+                  "near_mm": int(spot.get("near_mm") or SUMMON_NEAR_MM)}
     except (KeyError, TypeError, ValueError):
         SUMMON = None
     HELD_REQUESTS = {str(k): str(why) for k, why in (v.get("held_requests") or {}).items()}
@@ -1305,11 +1308,25 @@ class Pilot:
     # ---- called over for service ------------------------------------------------------------------------------
     # A grown-up who has to change a brush or a filter asks the robot to come to them. It drives to the configured
     # spot (no cleaning on the way) and stays there, doing nothing, for as long as it takes. The grown-up sends it
-    # home; seeing it back on the dock is what ends this. Nothing here ever sends it home or starts it.
+    # home; seeing it back on the dock is what ends this. Once it is there, nothing here sends it home or starts it.
+    # "Stopped" is not "arrived": a robot that gives up at a closed door also stops. So where there is a live
+    # locator, ready is said only for a fresh position near the spot, and a robot that stopped short is sent home.
     def summon_text(self, state=None):
         state = state or (self.D.get("summon") or {}).get("state")
         return {"coming": "Robot is coming to the %s", "ready": "Robot ready in the %s"}.get(state, "%s") % (
             SUMMON["name"] if SUMMON else "")
+
+    def summon_stopped_at(self, stopped, now):
+        """-> (metres from the spot, room) from a position reported after it stopped; (None, None) when there is no
+        such reading yet; ("unknown", None) when this house has no live locator to ask."""
+        if not LOCATOR_SENSOR:
+            return "unknown", None
+        row = self.get(LOCATOR_SENSOR)
+        a = row.get("attributes") or {}
+        x, y, seen = a.get("x"), a.get("y"), a.get("observed_at")
+        if not all(type(v) in (int, float) for v in (x, y, seen)) or seen < stopped or now - seen > 120:
+            return None, None
+        return math.hypot(x - SUMMON["x"], y - SUMMON["y"]) / 1000, row.get("state")
 
     def summon_block(self, vs, incl, now):
         """Why the robot cannot be called over right now, or None."""
@@ -1362,9 +1379,24 @@ class Pilot:
             if vs == "error":
                 over = "it reported a fault on the way"
             elif cur["moved"] and vs in ("idle", "paused"):
-                cur.update(state="ready", ready_since=now)
-                self.log("summon_ready", request_id=cur.get("request_id"), took_s=int(now - cur["since"]))
-            elif cur["moved"] and vs in ("docked", "returning"):
+                cur.setdefault("stopped", now)
+                away, room = self.summon_stopped_at(cur["stopped"], now)
+                waited = now - cur["stopped"] > SUMMON_PLACE_S
+                if away == "unknown" or (away is None and waited):
+                    cur.update(state="ready", ready_since=now, confirmed=False)
+                elif away is not None and away * 1000 <= SUMMON["near_mm"]:
+                    cur.update(state="ready", ready_since=now, confirmed=True, away_m=round(away, 1))
+                elif away is not None:
+                    over = "it stopped %s, %.0f m short of the %s (is a door closed, or something in the way?)" % (
+                        "in " + room if room not in (None, "", "unknown", "unavailable") else "on the way",
+                        away, SUMMON["name"])
+                    self.call("vacuum.return_to_base", {"entity_id": VAC})     # it is not where the grown-up is waiting
+                if cur["state"] == "ready":
+                    self.log("summon_ready", request_id=cur.get("request_id"), took_s=int(now - cur["since"]),
+                             confirmed=cur["confirmed"], away_m=cur.get("away_m"))
+            elif cur["moved"] and cur.get("stopped"):
+                cur.pop("stopped", None)            # it is moving again
+            elif cur["moved"] and vs in ("docked", "returning") and not cur.get("stopped"):
                 over = "it went back to its dock without getting there"
             elif not cur["moved"] and now - cur["since"] > SUMMON_START_S:
                 over = "it never set off"
@@ -1385,6 +1417,7 @@ class Pilot:
         block = None if cur else self.summon_block(vs, incl, now)
         return {"configured": bool(SUMMON), "place": SUMMON["name"] if SUMMON else None,
                 "state": cur.get("state") or "none", "text": self.summon_text() if cur else "",
+                "confirmed": cur.get("confirmed"),
                 "since": cur.get("ready_since") or cur.get("since"), "can_summon": bool(SUMMON) and not cur and not block,
                 "why_not": block,
                 "last_problem": ("The robot did not come: " + last["why"]) if last.get("failed")

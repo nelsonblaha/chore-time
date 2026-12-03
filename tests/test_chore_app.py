@@ -3510,8 +3510,10 @@ class Vacuum(unittest.TestCase):
         return self.posts[-1][2]["summon"]
 
     def test_called_over_for_service_it_drives_to_the_spot_and_waits_until_sent_home(self):
-        self.va.SUMMON = {"x": 30100, "y": 24200, "name": "Den"}
+        self.va.SUMMON = {"x": 30100, "y": 24200, "name": "Den", "near_mm": 1500}
         self.addCleanup(setattr, self.va, "SUMMON", None)
+        self.addCleanup(setattr, self.va, "LOCATOR_SENSOR", self.va.LOCATOR_SENSOR)
+        self.va.LOCATOR_SENSOR = "sensor.where"
         before = self.p.summon_public("docked", "off", self.now[0])
         self.assertEqual((before["state"], before["can_summon"], before["place"]), ("none", True, "Den"))
         first = self.summon()
@@ -3526,7 +3528,11 @@ class Vacuum(unittest.TestCase):
                          ("coming", "Robot is coming to the Den", "Robot is coming to the Den"))
         self.S(self.va.VAC, "idle")
         self.assertEqual(self.tick(), [])
-        self.assertEqual((self.summoned()["state"], self.summoned()["text"]), ("ready", "Robot ready in the Den"))
+        self.assertEqual(self.summoned()["state"], "coming")                  # stopped, but where? not said yet
+        self.S("sensor.where", "Den", x=30900, y=24600, observed_at=self.now[0])
+        self.assertEqual(self.tick(), [])
+        self.assertEqual((self.summoned()["state"], self.summoned()["text"], self.summoned()["confirmed"]),
+                         ("ready", "Robot ready in the Den", True))
         self.assertFalse(self.summoned()["can_summon"])
         # it stays there: hours pass, the floor is empty, rooms are due and a clean is asked for, and nothing is sent
         asked = self.p.button_request({"gesture": "double", "rooms": ["Kitchen"], "request_id": "clean-kitchen"})
@@ -3543,7 +3549,7 @@ class Vacuum(unittest.TestCase):
 
     def test_a_robot_that_is_working_or_has_no_service_spot_is_not_called_over(self):
         self.assertEqual(self.summon()["why"], "no service spot is set up for this robot")
-        self.va.SUMMON = {"x": 1, "y": 2, "name": "Den"}
+        self.va.SUMMON = {"x": 1, "y": 2, "name": "Den", "near_mm": 1500}
         self.addCleanup(setattr, self.va, "SUMMON", None)
         self.S(self.va.VAC, "cleaning")
         self.S(self.va.IN_CLEAN, "on")
@@ -3553,8 +3559,35 @@ class Vacuum(unittest.TestCase):
         self.assertEqual(self.calls, [])                                      # and its clean is not cancelled
         self.assertFalse(self.p.D.get("summon"))
 
+    def test_a_robot_that_stops_short_is_not_called_ready_and_goes_home(self):
+        self.va.SUMMON = {"x": 30100, "y": 24200, "name": "Den", "near_mm": 1500}
+        self.addCleanup(setattr, self.va, "SUMMON", None)
+        self.addCleanup(setattr, self.va, "LOCATOR_SENSOR", self.va.LOCATOR_SENSOR)
+        self.va.LOCATOR_SENSOR = "sensor.where"
+        self.S(self.va.ENABLE, "off")
+        self.S("sensor.where", "Hall", x=24800, y=25800, observed_at=self.now[0] - 400)   # an old reading
+        self.summon()
+        self.S(self.va.VAC, "cleaning")
+        self.tick()
+        self.S(self.va.VAC, "idle")                                           # it gave up at a closed door
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.summoned()["state"], "coming")
+        self.S("sensor.where", "Hall", x=24800, y=25800, observed_at=self.now[0])
+        self.assertEqual(self.tick(), ["vacuum.return_to_base"])
+        self.assertEqual(self.summoned()["state"], "none")
+        self.assertEqual(self.summoned()["last_problem"], "The robot did not come: it stopped in Hall, 6 m short of the Den "
+                                                          "(is a door closed, or something in the way?)")
+        # with no locator at all there is nothing to check a stop against, and with one that stays silent it says so
+        self.va.LOCATOR_SENSOR = None
+        self.summon("call-2")
+        self.S(self.va.VAC, "cleaning")
+        self.tick()
+        self.S(self.va.VAC, "idle")
+        self.tick()
+        self.assertEqual((self.summoned()["state"], self.summoned()["confirmed"]), ("ready", False))
+
     def test_a_robot_that_never_sets_off_or_turns_back_says_so(self):
-        self.va.SUMMON = {"x": 1, "y": 2, "name": "Den"}
+        self.va.SUMMON = {"x": 1, "y": 2, "name": "Den", "near_mm": 1500}
         self.addCleanup(setattr, self.va, "SUMMON", None)
         self.S(self.va.ENABLE, "off")                                         # nothing else is going on
         self.summon()
