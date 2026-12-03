@@ -5809,7 +5809,11 @@ class H(BaseHTTPRequestHandler):
                 return self.send(409, {"error": "First " + " and ".join(names_) + ". Then chores come back until bedtime."})
             ast_ = ((st.get("adult_first") or {}).get(chore_) or {})
             ak_ = (ast_.get("kids") or {}).get(kid_) or {}
-            if (chores.get(chore_) or {}).get("adult_first") and not ak_.get("trained"):
+            # Joining a team that is already at work needs no second invitation: the grown-up who accepted is
+            # helping that team, exactly as when its leader adds a helper.
+            joining_team_ = p == "/api/team" and b.get("join") and any(
+                who_ != kid_ and job_.get("chore") == chore_ for who_, job_ in (st.get("active") or {}).items())
+            if (chores.get(chore_) or {}).get("adult_first") and not ak_.get("trained") and not joining_team_:
                 if ast_.get("snoozed_until", 0) > time.time():
                     return self.send(409, {"error": "Every grown-up is busy. This will come back when one is available."})
                 if not ak_.get("approved"):

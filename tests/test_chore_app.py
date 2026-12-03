@@ -4912,6 +4912,33 @@ class GrownUpStartsVR(Case):
         self.assertEqual(report["event"]["points"], 5)   # still the ordinary price every time
         self.assertEqual(a.post("/api/start", {"kid": "max", "chore": "snack_mix"})[0], 409)   # certified per kid
 
+    def test_a_sibling_can_join_a_supervised_job_already_under_way(self):
+        c = base_config()
+        c["chores"].insert(0, {"id": "snack_mix", "name": "Make snack mix", "icon": "1f95c", "points": 5,
+                               "cooldown_h": 0, "adult_first": True, "certify_bonus": 5, "each_kid": True})
+        a = App(c)
+        self.addCleanup(a.close)
+        # Nobody is at work yet: joining is not a way around the grown-up's invitation.
+        self.assertEqual(a.post("/api/team", {"kid": "max", "chore": "snack_mix", "join": True})[0], 409)
+        code, ask = a.post("/api/assist_request", {"kid": "ava", "chore": "snack_mix"})
+        self.assertEqual(a.post("/api/assist_answer", {"nonce": ask["nonce"], "by": "jordan", "ok": True})[0], 200)
+        self.assertEqual(a.post("/api/start", {"kid": "ava", "chore": "snack_mix"})[0], 200)
+        code, joined = a.post("/api/team", {"kid": "max", "chore": "snack_mix", "join": True})
+        self.assertEqual(code, 200, joined)   # the grown-up helping Ava is helping the team
+        self.assertEqual(joined["state"]["active"]["max"]["team"], ["ava", "max"])
+        code, report = a.post("/api/report", {"kid": "ava", "chore": "snack_mix", "feeling": "ok"})
+        self.assertEqual((code, report["event"]["split"]), (200, {"ava": 5, "max": 5}), report)
+        self.assertEqual(a.post("/api/inspect", {"ref": report["event"]["id"], "by": "jordan", "ok": True,
+                                                  "points": 10})[0], 200)
+        state = a.state()
+        self.assertEqual((state["balance"]["ava"], state["balance"]["max"]), (5, 5))
+        # The shared run used up the invitation for both of them, and neither is certified by it.
+        self.assertEqual(state["adult_first"]["snack_mix"]["kids"]["max"], {"trained": False, "approved": False})
+        self.assertEqual(a.post("/api/start", {"kid": "max", "chore": "snack_mix"})[0], 409)
+        self.assertEqual(a.post("/api/start", {"kid": "ava", "chore": "snack_mix"})[0], 409)
+        code, reply = a.post("/api/skill_certify", {"chore": "snack_mix", "kid": "max", "by": "jordan"})
+        self.assertEqual((code, reply["state"]["balance"]["max"]), (200, 10), reply)
+
     def test_certify_bonus_is_an_editable_chore_field(self):
         a = self.app if hasattr(self, "app") else App()
         code, reply = a.post("/api/chore", {"by": "jordan", "chore": {"id": "snack_mix", "name": "Make snack mix",
