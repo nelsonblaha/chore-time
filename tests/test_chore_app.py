@@ -2917,6 +2917,13 @@ class Vacuum(unittest.TestCase):
         seen("Entry"); p.note_route(self.now[0]); self.now[0] += 16; seen("Entry"); p.note_route(self.now[0])
         self.assertEqual(p.fold_route(["Hall", "Kitchen"], "done", "auto", self.now[0])["crossed"], ["Entry"])
         self.assertEqual(p.D["routes"]["Hall"]["runs"], 2)      # two rooms sent together teach neither
+        # a run planned for two rooms that ended with only the first launched is a run to that room alone
+        p.D.update(phase="docking", run_started=self.now[0], gi=0, launched=["Hall"],
+                   groups=[{"mode": "vacuum", "rooms": ["Hall"]}, {"mode": "vacuum", "rooms": ["Kitchen"]}])
+        seen("Entry"); p.note_route(self.now[0]); self.now[0] += 16; seen("Entry"); p.note_route(self.now[0])
+        p.finish("docked: person stayed", self.now[0])
+        self.assertEqual((p.D["routes"]["Hall"]["runs"], p.D["routes"]["Hall"]["crossed"].get("Entry")), (3, 1))
+        self.assertNotIn("launched", p.D)
 
     def test_a_robot_sent_home_that_does_not_dock_is_reported(self):
         va, p = self.va, self.p

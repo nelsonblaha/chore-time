@@ -2102,6 +2102,7 @@ class Pilot:
                                  "mode_select": MODE_SEL, "cleaning_mode": gr["mode"], "fan_speed": fan})
         self.D.update(group_started=now, saw_clean=False, device_task_acknowledged=False, fan=fan, docked_since=0,
                       dispatched={"mode": gr["mode"], "fan": fan})
+        self.D["launched"] = [r for r in self.D.get("launched") or [] if r not in gr["rooms"]] + list(gr["rooms"])
         self.log("launch", rooms=gr["rooms"], mode=gr["mode"], fan=fan)
 
     def explore_rooms(self, on, now):
@@ -2155,6 +2156,7 @@ class Pilot:
                 for group in groups:
                     if status[group["rooms"][0]].get("full_power_only"):
                         group["full_power_only"] = True
+        self.D.pop("launched", None)
         self.D.update(phase="running", groups=groups, gi=0, run_started=now, paused_at=0, pauses=[], trouble=None,
                       clean_first=0, clean_last=0, saw_clean=False, docked_since=0, docking_since=0,
                       resume_fallback=False, explore=explore, run_kind=run_kind, applied={}, dispatched=None,
@@ -2336,7 +2338,9 @@ class Pilot:
                 D.update(fail_streak=0, backoff_until=0)
         groups = D.get("groups") or []
         run_rooms = list(dict.fromkeys(r for g in groups for r in (g.get("rooms") or [])))
-        self.fold_route(run_rooms, why, run_kind, now)
+        # the route record is about the rooms the robot was really sent to: a run that ended before its second room
+        # was launched is a run to the first alone, and teaches that room's way
+        self.fold_route(D.pop("launched", None) or run_rooms, why, run_kind, now)
         cancel_forget = bool(D.pop("cancel_forget", False))
         if run_kind == "manual":
             self.finish_manual(why == "done", why, now)
