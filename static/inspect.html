@@ -336,10 +336,10 @@ function renderChoreForm(){if($("cfname"))return;var c=CHFORM.id?choreOf(CHFORM.
     L("Where")+'<select id="cfwhere" class="cfi">'+rooms+'</select>'+
     L("Who can do it")+'<div class="cfrow">'+kids.map(function(k){return '<label class="cfck"><input type="checkbox" class="cfkid" value="'+k.id+'"'+(!c.only||c.only.indexOf(k.id)>=0?" checked":"")+'> '+E(k.icon)+' '+esc(k.name)+'</label>'}).join("")+'</div>'+
     (H.length>1?L("Which house")+'<select id="cfhouse" class="cfi">'+H.map(function(h,i){var v=i?h.id:"";return '<option value="'+v+'"'+((c.household||"")===v?" selected":"")+'>'+esc(h.name)+'</option>'}).join("")+'<option value="any"'+(c.household==="any"?" selected":"")+'>Either house</option></select>':'')+
-    '<details class="cfmore"'+(c.from||c.until||c.after||c.before||c.daylight||c.dry||c.est_minutes?" open":"")+'><summary>More: dates, times, outdoor conditions, length</summary>'+
+    '<details class="cfmore"'+(c.from||c.until||c.after||c.before||c.daylight||c.dry||c.promote||c.est_minutes?" open":"")+'><summary>More: dates, times, outdoor conditions, length</summary>'+
     '<div class="cfrow"><div>'+L("Available from")+'<input id="cffrom" class="cfi" type="date" value="'+esc(c.from||"")+'"></div><div>'+L("Until")+'<input id="cfuntil" class="cfi" type="date" value="'+esc(c.until||"")+'"></div></div>'+
     '<div class="cfrow"><div>'+L("Not before")+'<input id="cfafter" class="cfi" type="time" value="'+esc(c.after||"")+'"></div><div>'+L("Not after")+'<input id="cfbefore" class="cfi" type="time" value="'+esc(c.before||"")+'"></div></div>'+
-    '<div class="cfrow"><div><label class="cfck"><input type="checkbox" id="cfday"'+(c.daylight?" checked":"")+'> Daylight only</label><label class="cfck"><input type="checkbox" id="cfdry"'+(c.dry?" checked":"")+'> Dry weather only</label></div><div>'+L("About how long","minutes")+'<input id="cfmin" class="cfi" style="width:6em" type="number" min="1" max="600" value="'+(c.est_minutes||"")+'"></div></div></details>'+
+    '<div class="cfrow"><div><label class="cfck"><input type="checkbox" id="cfday"'+(c.daylight?" checked":"")+'> Daylight only</label><label class="cfck"><input type="checkbox" id="cfdry"'+(c.dry?" checked":"")+'> Dry weather only</label><label class="cfck"><input type="checkbox" id="cfpromo"'+(c.promote?" checked":"")+'> Promote: shown to the kids first, in gold</label></div><div>'+L("About how long","minutes")+'<input id="cfmin" class="cfi" style="width:6em" type="number" min="1" max="600" value="'+(c.est_minutes||"")+'"></div></div></details>'+
     '<div class="cfrow" style="margin-top:14px"><button class="ok tvgo" id="cfgo">'+(ed?"Save":"Add chore")+'</button>'+(ed?'<button class="no" id="cfdel">Remove from chart</button>':'')+'</div>';
   $("cfrep").onchange=function(){$("cfeveryw").style.display=this.value==="every"?"":"none"};
   if(ed)$("cfdel").onclick=function(){var b=this;if(!b.dataset.sure){b.dataset.sure=1;b.textContent="Tap again to remove "+c.name;return}
@@ -349,7 +349,7 @@ function renderChoreForm(){if($("cfname"))return;var c=CHFORM.id?choreOf(CHFORM.
     if(!only.length){toast("Pick at least one kid");return}
     var ch={id:CHFORM.id||undefined,name:nm,points:pts===""?null:+pts,icon:emojiCode($("cficon").value)||c.icon||"2b50",desc:$("cfdesc").value.trim(),
       where:$("cfwhere").value,only:only,from:$("cffrom").value,until:$("cfuntil").value,after:$("cfafter").value,before:$("cfbefore").value,
-      daylight:$("cfday").checked,dry:$("cfdry").checked,est_minutes:$("cfmin").value===""?null:+$("cfmin").value};
+      daylight:$("cfday").checked,dry:$("cfdry").checked,promote:$("cfpromo").checked,est_minutes:$("cfmin").value===""?null:+$("cfmin").value};
     if(r!=="keep"){ch.once=r==="once";ch.each_daily=r==="daily";ch.on_demand=r==="ondemand";ch.cooldown_h=r==="every"?Math.max(1,Math.round(+$("cfdays").value||1))*24:0}
     if($("cfhouse"))ch.household=$("cfhouse").value;
     post("/api/chore",{chore:ch},(ed?"Saved ":"Added ")+nm).then(closePM)};

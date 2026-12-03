@@ -65,6 +65,7 @@ The reward ids `show`, `movie` and `games` unlock TVs: streaming/casting, stream
 | `daylight` | closed after sunset (needs Home Assistant's `sun`) |
 | `dry` | closed while current weather/rain evidence says wet or is unavailable; automatically reopens when fresh evidence says dry |
 | `once` | disappears after it passes once |
+| `promote` | `true`: the job leads the kids' list with a gold border until it is gone, so a one-off gets seen. It blocks nothing |
 | `on_demand` | hidden until a grown-up opens it (a button on the parents' page), e.g. laundry after running the machines; hidden again once it passes |
 | `from`, `until` | ISO dates when it's available |
 | `price_dates` | `{"2026-12-24": 8}`: a different price on one day |

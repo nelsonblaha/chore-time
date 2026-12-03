@@ -4897,9 +4897,12 @@ class ChoreForm(Case):
             "name": "Plug things in", "points": 2, "icon": "1f50c", "desc": "Everything at the outlet by the speaker",
             "once": True, "each_daily": False, "on_demand": False, "cooldown_h": 0, "where": "Living Room",
             "only": ["ava", "max"], "household": "any", "after": "07:30", "before": "bad", "from": "", "until": "2026-12-01",
-            "daylight": False, "dry": False, "est_minutes": 5}})
+            "daylight": False, "dry": False, "est_minutes": 5, "promote": True}})
         self.assertEqual(code, 200, r)
         ch = next(x for x in self.s.cfg()["chores"] if x["name"] == "Plug things in")
+        self.assertIs(ch["promote"], True)   # a promoted job leads the kids' list in gold (kids page: hero)
+        self.assertIn('||!!c.promote||', (REPO / "static" / "kids.html").read_text())
+        self.assertIn('promote:$("cfpromo").checked', (REPO / "static" / "inspect.html").read_text())
         self.assertEqual((ch["desc"], ch["once"], ch["where"], ch["floor"], ch["map_rooms"]),
                          ("Everything at the outlet by the speaker", True, "Living Room", "Downstairs", ["living_room"]))
         self.assertEqual((ch["only"], ch["household"], ch["after"], ch["until"], ch["est_minutes"]), (["ava", "max"], "any", "07:30", "2026-12-01", 5))
@@ -4937,10 +4940,12 @@ class ChoreForm(Case):
         self.s.HOUSE.setdefault("house_tasks", {})["floors"] = {"Downstairs": ["Living Room"]}
         code, r = self.app.post("/api/chore", {"by": "jordan", "chore": {
             "name": "Plug things in", "points": 1, "desc": "At the outlet by the speaker", "once": True, "cooldown_h": 0,
-            "each_daily": False, "on_demand": False, "where": "Living Room", "only": ["ava"], "household": "any", "after": "07:30"}})
+            "each_daily": False, "on_demand": False, "where": "Living Room", "only": ["ava"], "household": "any", "after": "07:30",
+            "promote": True}})
         self.assertEqual(code, 200, r)
         self.s.grocy_chores_pull()
         ch = next(x for x in self.s.cfg()["chores"] if x["name"] == "Plug things in")
+        self.assertIs(ch.get("promote"), True)
         self.assertEqual((ch["desc"], ch.get("once"), ch.get("where"), ch.get("floor"), ch.get("only"), ch.get("household"), ch.get("after"), ch.get("hidden")),
                          ("At the outlet by the speaker", True, "Living Room", "Downstairs", ["ava"], "any", "07:30", None))
         # now every 3 days, not a room, and no longer one-time

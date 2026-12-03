@@ -1428,7 +1428,7 @@ def certify_at(ch, slot):
 
 # Fields a grown-up can set on a chart chore from the parents' page (the full chore form). Only keys present in the
 # request change; an empty/false value removes the key so chores.json stays tidy.
-CHORE_FLAGS = ("once", "each_daily", "each_kid", "on_demand", "daylight", "dry", "adult_first")
+CHORE_FLAGS = ("once", "each_daily", "each_kid", "on_demand", "daylight", "dry", "adult_first", "promote")
 
 
 def chore_fields(ch, c):
@@ -1496,7 +1496,7 @@ def grocy_period(x, more):
     return {"period_type": "dynamic-regular", "period_days": max(1, days)} if float(x.get("cooldown_h") or 0) > 0 else {"period_type": "manually"}
 
 
-GROCY_EXTRA_KEYS = ("once", "each_daily", "each_kid", "on_demand", "daylight", "dry", "adult_first", "household", "from", "until", "after", "before", "est_minutes", "certify_bonus")
+GROCY_EXTRA_KEYS = ("once", "each_daily", "each_kid", "on_demand", "daylight", "dry", "adult_first", "promote", "household", "from", "until", "after", "before", "est_minutes", "certify_bonus")
 
 
 def grocy_chore_userfields(gid, x, more, new=False):
