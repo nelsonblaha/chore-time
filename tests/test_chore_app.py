@@ -3575,11 +3575,26 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.tick(1100)
         self.g["LOCATOR_TRUTH"] = [{"vacuum": self.V, "room": "Den", "at": 1010, "by": "jordan"}]   # seen 90 s ago
         s = self.tick(1100.5)
-        self.assertEqual(self.L.M[self.V][self.L.cell(10000, 10000)].get("Den"), 3)
+        self.assertEqual(self.L.M[self.V][self.L.cell(10000, 10000)], {"Den": 3})        # relearned outright
+        self.assertEqual(self.L.standing(self.V, 10000, 10000, "Den"), (3, False))
+        self.assertTrue(self.L.standing(self.V, 10300, 10000, "Kitchen")[1])              # next door is now in doubt
         self.assertEqual((s["corrections"], s["correction_misses"]), (1, 1))
         case = json.loads(self.L.corrections_path.read_text().splitlines()[-1])
         self.assertEqual((case["said"], case["believed"], case["miss"], case["robot_stayed_put"], case["by"]),
                          ("Den", "Kitchen", True, True, "jordan"))
+
+    def test_the_robots_own_word_is_not_fully_sure_until_something_else_confirms_the_room(self):
+        self.ha[self.R] = lambda: {"state": "Kitchen"}
+        self.pos = (10000, 10000)
+        self.vac = {"state": "cleaning", "last_changed": self.iso(900)}
+        s = self.tick(1000)
+        self.assertEqual((s["state"], s["confidence"], s["independent_confirmations"], s["disputed"]),
+                         ("Kitchen", 0.6, 0, False))
+        self.L.learn(self.V, 10000, 10000, "Kitchen", proof=True)        # a camera saw it there once
+        s = self.tick(1020)
+        self.assertEqual((s["confidence"], s["independent_confirmations"]), (1.0, 1))
+        self.L.M["_disputed"] = {self.V: {self.L.cell(10000, 10000): {"said": "Den", "believed": "Kitchen", "at": 1}}}
+        self.assertEqual(self.tick(1040)["confidence"], 0.3)
 
     def test_one_radar_never_creates_a_global_plan_transform(self):
         self.L.xy[self.V] = ((4, 6), self.now)

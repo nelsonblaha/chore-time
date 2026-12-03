@@ -35,6 +35,10 @@ fixed points, each room's learned floor against its outline (plan_source room_an
 and mirror), and "plan_floor" ([x0, y0, x1, y1] or an outline) bounds the floor. A drawing position is published only
 when its fit is tight enough, it is on the floor, and it is in or within plan_margin of the room the robot is in;
 otherwise plan_x/plan_y are empty and plan_why says why.
+The room read from the robot's own position is an interpretation, not a fact: `independent_confirmations` counts the
+votes from anything other than the robot (a person, a camera, another sensor) for that room on and around that spot,
+confidence is capped at 0.6 where there are none and at 0.3 where the spot is `disputed` (a person's correction next
+door contradicted it). A correction relearns its own cell outright; all are kept in robot-location-corrections.jsonl.
 `still_s` is how long the robot's own position has not moved while it is out, and `stalled` is true once it has
 "cleaned" without moving for three minutes (stuck, or its position has frozen). A robot that is not moving explains no
 motion sensor, camera motion, moving radar target or sound: those are a person.
@@ -62,6 +66,8 @@ AWAY_STATES = ("returning", "paused", "idle", "error")
 DOCK_STATES = ("docked", "charging")
 MOVING_STATES = ("cleaning", "returning")
 STILL_MAP = 150     # map units (mm): the robot's own position within this of where it was has not moved
+UNCONFIRMED_CONF = 0.6   # the most the robot's own word is worth where nothing independent has confirmed the room
+DISPUTED_CONF = 0.3      # ... and where a person has contradicted that interpretation next door
 STALLED_S = 180     # "cleaning" with a position that has not moved this long: stuck, or its position has frozen
 STAMPS = ("observed_at", "expires_at", "published_at", "held_since", "evidence", "still_s")
 # --- fusion: every live source is evidence; each source's trust is learned from moments the answer is known
@@ -268,10 +274,42 @@ class Locator:
     def cell(self, x, y):
         return f"{x // CELL},{y // CELL}"
 
-    def learn(self, vac, x, y, room):
+    def learn(self, vac, x, y, room, proof=False):
+        """One vote that this spot on the robot's map is in `room`. proof: the vote comes from something other than
+        the robot's own room report (a person, a camera, another sensor), and is also counted as independent proof."""
         cells = self.M.setdefault(vac, {})
         c = cells.setdefault(self.cell(x, y), {})
         c[room] = c.get(room, 0) + 1
+        if proof:
+            p = self.M.setdefault("_proof", {}).setdefault(vac, {}).setdefault(self.cell(x, y), {})
+            p[room] = p.get(room, 0) + 1
+            ((self.M.get("_disputed") or {}).get(vac) or {}).pop(self.cell(x, y), None)   # proof settles a dispute here
+
+    def correct(self, vac, x, y, room, believed, at):
+        """A person saw the robot here, in `room`: that settles this spot. The cell is relearned as that room (what
+        the robot's own reports had taught it is dropped), and if the locator believed otherwise the cells around it
+        are marked disputed, so the same interpretation is not trusted next door until proof says which is right."""
+        key = self.cell(x, y)
+        cells = self.M.setdefault(vac, {})
+        cells[key] = {room: max(3, sum((cells.get(key) or {}).values()))}
+        p = self.M.setdefault("_proof", {}).setdefault(vac, {})
+        p[key] = {room: (p.get(key) or {}).get(room, 0) + 3}
+        disputed = self.M.setdefault("_disputed", {}).setdefault(vac, {})
+        disputed.pop(key, None)
+        if believed not in (None, "unknown", room):
+            cx, cy = (int(v) for v in key.split(","))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    near = f"{cx + dx},{cy + dy}"
+                    if near != key and believed in (cells.get(near) or {}) and room not in (p.get(near) or {}):
+                        disputed[near] = {"said": room, "believed": believed, "at": int(at)}
+
+    def standing(self, vac, x, y, room):
+        """(independent proofs for this room on and around this spot, whether the spot is disputed)"""
+        cx, cy = x // CELL, y // CELL
+        proof = (self.M.get("_proof") or {}).get(vac) or {}
+        count = sum((proof.get(f"{cx + dx},{cy + dy}") or {}).get(room, 0) for dx in (-1, 0, 1) for dy in (-1, 0, 1))
+        return count, f"{cx},{cy}" in ((self.M.get("_disputed") or {}).get(vac) or {})
 
     def classify(self, vac, x, y):
         cells = self.M.get(vac) or {}
@@ -368,7 +406,7 @@ class Locator:
                     continue
                 # Replaying a verified pair can teach its historical map cell. It cannot create live presence.
                 if isinstance(xy,(list,tuple)) and len(xy) == 2 and all(type(x) is int for x in xy):
-                    self.learn(vac,*xy,room)
+                    self.learn(vac,*xy,room,proof=True)
                 if now-at <= 15 and self.floor_empty(self.cfg[vac],now):
                     robot = self.g['ha_get'](vac,self.tok)
                     if robot.get('state') in ('cleaning','returning') and epoch(robot) <= at:
@@ -392,7 +430,7 @@ class Locator:
             if not xy:
                 continue
             for _ in range(int(t.get("weight", 3))):
-                self.learn(vac, *xy, t["room"])
+                self.learn(vac, *xy, t["room"], proof=True)
             self.fix[vac] = {"xy": xy, "room": t["room"], "votes": {t["room"]: t.get("how", "camera")}, "at": now}
             changed = True
         return changed
@@ -791,11 +829,9 @@ class Locator:
             stayed = bool(mark and mark[1] <= at and xy[0] and now - xy[1] <= POS_TTL
                           and self.g["ha_get"](vac, self.tok).get("state") not in MOVING_STATES)
             if xy[0] and abs(xy[1] - at) <= TRUTH_SLACK_S:
-                for _ in range(3):
-                    self.learn(vac, *xy[0], t["room"])
+                self.correct(vac, *xy[0], t["room"], believed.get("room"), at)
             elif stayed:                      # reported late, but the robot has not moved since before it was seen
-                for _ in range(3):
-                    self.learn(vac, *mark[0], t["room"])
+                self.correct(vac, *mark[0], t["room"], believed.get("room"), at)
             self.add(vac, "person", "person", t["room"], now if stayed else at)
             # every correction is kept with what the locator believed: a miss is a training case, not an average
             row = {"t": round(at, 3), "reported_at": round(now, 3), "robot": vac, "said": t["room"], "by": t.get("by"),
@@ -841,7 +877,7 @@ class Locator:
             if now - w["at"] < MOTION_CONFIRM_S:
                 keep.append(w)
             elif self.g["ha_get"](w["when"], self.tok).get("state") == "running":
-                self.learn(w["vacuum"], *w["xy"], w["room"])
+                self.learn(w["vacuum"], *w["xy"], w["room"], proof=True)
                 changed = True
         self.mwait = keep
         return changed
@@ -876,10 +912,19 @@ class Locator:
                 if conf >= LEARN_CONF and xy and now - xy[1] <= LOCATE_S and src != "position" \
                         and now - self.learned.get(vac, 0) >= LEARN_S:
                     self.learned[vac] = now
-                    self.learn(vac, *xy[0], room)
+                    self.learn(vac, *xy[0], room, proof=src != "map")
                     changed = True
             if self.xy.get(vac) and now - self.xy[vac][1] <= POS_TTL:
                 loc["xy"] = self.xy[vac][0]
+                # The robot's own position may be exact, but the room read from it is our interpretation. Where
+                # nothing independent has ever confirmed that interpretation it is not fully sure, and where a
+                # person has contradicted it next door it is doubtful, however sure the robot sounds.
+                if loc["room"] != "unknown" and loc.get("confidence") is not None \
+                        and (loc.get("fused_from") or loc["source"]) in ("map", "position"):
+                    proofs, disputed = self.standing(vac, *self.xy[vac][0], loc["room"])
+                    loc.update(independent_confirmations=proofs, disputed=disputed)
+                    cap = DISPUTED_CONF if disputed else UNCONFIRMED_CONF if not proofs else 1.0
+                    loc["confidence"] = min(loc["confidence"], cap)
             # how long the robot's own position has stood still while it is out: a robot that says it is cleaning
             # but has not moved for minutes is stuck, or its position has stopped updating; either way its room and
             # position are no longer a live reading, and the published sensor says so
@@ -925,6 +970,7 @@ class Locator:
                  "plan_source": loc.get("plan_source"), "plan_at": int(loc["plan_at"]) if loc.get("plan_at") else None,
                  "plan_model": loc.get("plan_model"), "plan_why": loc.get("plan_why"),
                  "still_s": loc.get("still_s"), "stalled": loc.get("stalled"),
+                 "independent_confirmations": loc.get("independent_confirmations"), "disputed": loc.get("disputed"),
                  "corrections": ((self.M.get("_score") or {}).get(vac) or {}).get("corrections", 0),
                  "correction_misses": ((self.M.get("_score") or {}).get(vac) or {}).get("misses", 0),
                  "reliability": {k: round((v[0] + 1) / (v[1] + 2), 2) for k, v in ((self.M.get("_rel") or {}).get(vac) or {}).items()},
