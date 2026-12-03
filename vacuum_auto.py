@@ -1184,14 +1184,14 @@ class Pilot:
             return {"ok": False, "rooms": [], "why": why}
 
         # What each press means on an idle robot:
-        #   single  marks its rooms for the next vacancy and never starts a clean, however often it is pressed.
-        #           Someone who cannot see that a room was marked hours ago must not start the robot by marking
-        #           it again.
-        #   double  is the deliberate "clean now": straight into the immediate queue, marked or not.
-        #   long    marks its selection first; a later long press on a selection that is entirely marked cleans now.
+        #   single  marks its rooms for the next vacancy.
+        #   long    marks every accessible allowed room of the floor for the next vacancy.
+        #   double  is the one deliberate "clean now": straight into the immediate queue, marked or not.
+        # A marking press never starts a clean, however often it is repeated: someone who cannot see that a room
+        # was marked hours ago must not start the robot on an occupied floor by marking it again.
         requested = self.room_requests()
         marked = all(room in requested for room in rooms)
-        if gesture == "single" or (gesture == "long" and not marked):
+        if gesture != "double":
             if not marked and not self._write_room_requests(rooms, True, now):
                 return {"ok": False, "action": "rejected", "rooms": [],
                         "why": "this floor has no Clean when vacant request store"}
@@ -1203,7 +1203,15 @@ class Pilot:
                      skipped=skipped, already=marked)
             self.save()
             return result
+        return self._queue_clean_now(gesture, rooms, whole_floor, supplied, skipped, request_id, now, body)
 
+    def _queue_clean_now(self, gesture, rooms, whole_floor, supplied, skipped, request_id, now, body):
+        """Put a physical selection into the immediate FIFO.
+
+        Presses reach this only as `double`. The `long` and whole-floor shapes are kept because a saved queue
+        can still hold such an item and the launcher re-reads them at the head of the queue.
+        """
+        D = self.D
         pending = {r for x in D["manual_queue"] for r in (x.get("rooms") or [])}
         already = [r for r in rooms if r in pending]
         existing_whole = any(x.get("whole_floor") or x.get("native_requested") for x in D["manual_queue"])

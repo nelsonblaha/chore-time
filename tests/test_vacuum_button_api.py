@@ -152,11 +152,12 @@ class VacuumButtonApiTest(unittest.TestCase):
                 body = {"floor": "downstairs", "gesture": gesture, "rooms": ["Hall"],
                         "button_source": "wall", "request_id": gesture}
                 with patch.object(fixture.p, "long_selection", return_value=(["Hall"], False, [])):
-                    # single marks and marks again; long marks then cleans now; double cleans now at once
+                    # single and long mark, and mark again; only the double press cleans now
                     presses = {"single": (("", "queued_when_vacant"), ("-again", "queued_when_vacant"),
                                           ("-now", "clean_now_queued")),
                                "double": (("", "clean_now_queued"),),
-                               "long": (("", "queued_when_vacant"), ("-again", "clean_now_queued"))}[gesture]
+                               "long": (("", "queued_when_vacant"), ("-again", "queued_when_vacant"),
+                                        ("-now", "clean_now_queued"))}[gesture]
                     for suffix, action in presses:
                         press = dict(body, request_id=gesture + suffix)
                         if suffix == "-now":

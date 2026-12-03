@@ -796,13 +796,16 @@ class Upstairs(unittest.TestCase):
         return self.p.button_request({"gesture": gesture, "rooms": rooms or [], "request_id": request_id})
 
     def clean_now(self, gesture="double", rooms=None, request_id="press-1"):
-        """The deliberate double press cleans now; a long press marks first and its repeat cleans now."""
-        if gesture == "single":
-            gesture = "double"          # a single press only ever marks
+        """Immediate work. A press reaches it only as the deliberate double press; single and long only mark.
+
+        Whole-floor ("long") work can still sit in a saved queue, so those tests place it there directly.
+        """
         if gesture == "long":
-            first = self.button(gesture, rooms, request_id + "-vacant")
-            self.assertEqual(first["action"], "queued_when_vacant")
-        return self.button(gesture, rooms, request_id)
+            selected, whole_floor, skipped = self.p.long_selection(rooms or [])
+            self.p.D.setdefault("manual_queue", [])
+            return self.p._queue_clean_now("long", selected, whole_floor, rooms or [], skipped, request_id,
+                                           self.now[0], {"rooms": rooms or []})
+        return self.button("double", rooms, request_id)
 
     def finish_manual_clean(self):
         self.S("vacuum.up", "cleaning")
@@ -963,15 +966,17 @@ class Upstairs(unittest.TestCase):
         launch = next(data for service, data in calls if service == "script.vacuum_clean_rooms")
         self.assertEqual(launch["rooms"], ["Hall"])
 
-    def test_long_press_merges_vacancy_rooms_then_promotes_only_when_all_are_already_flagged(self):
+    def test_long_press_marks_the_floor_and_never_cleans_now_however_often(self):
         self.button(rooms=["Bath"], request_id="one")
         with patch.object(self.p, "long_selection", return_value=(["Bath", "Hall"], False, [])):
-            result = self.button("long", ["Bath", "Hall"], "two")
-            self.assertEqual(result["action"], "queued_when_vacant")
+            result = self.button("long", [], "two")
+            self.assertEqual((result["action"], result["why"]), ("queued_when_vacant", "queued for the next vacancy"))
             self.assertEqual(set(self.p.room_requests()), {"Bath", "Hall"})
-            promoted = self.button("long", ["Bath", "Hall"], "three")
-        self.assertEqual(promoted["action"], "clean_now_queued")
-        self.assertEqual([x["rooms"] for x in self.p.D["manual_queue"]], [["Bath", "Hall"]])
+            again = self.button("long", [], "three")          # every room is already marked: still no clean
+        self.assertEqual((again["action"], again["rooms"], again["why"]),
+                         ("queued_when_vacant", ["Bath", "Hall"], "already queued for the next vacancy"))
+        self.assertEqual(self.p.D["manual_queue"], [])
+        self.assertNotIn("vacuum.start", [svc for svc, _ in self.calls])
 
     def test_double_press_cleans_now_without_a_vacancy_mark(self):
         result = self.button("double", ["Bath", "Hall"], "now")

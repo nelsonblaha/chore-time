@@ -178,18 +178,15 @@ What a press means while the robot is idle:
 | gesture | effect |
 |---|---|
 | `single` | marks its rooms "clean when vacant" (`queued_when_vacant`). It never starts a clean: pressed again on a room that is already marked, the room stays marked and the reply says `already queued for the next vacancy` |
-| `double` | the deliberate "clean now": its rooms go straight into the immediate queue (`clean_now_queued`), marked or not |
-| `long` | marks its selection for the next vacancy; a later long press on a selection that is entirely marked cleans it now |
+| `long` | marks every accessible allowed room of the floor the same way, and likewise never starts a clean |
+| `double` | the one deliberate "clean now": its rooms go straight into the immediate queue (`clean_now_queued`), marked or not |
 
 Any of the three while that robot has committed or preparing work cancels the work and sends the robot home
 (`cancelled_and_docking`). Each accepted press also confirms its rooms vacuum-ready. The queue never preempts a
 clean already in progress, a paused/returning robot, or a recharge or mop-wash dock break; it waits for
 confirmed completion before starting the next item and survives an app restart. Rooms already active
-or queued are deduplicated while still appearing in the response. When any accessible room is marked
-untidy, a long press queues the remaining accessible allowed segments in order, one room at a time,
-and skips untidy or blocked ones. With no accessible untidy room, it uses the robot's genuine
-whole-floor start unless that would enter a reachable room under a standing exclusion. That decision
-is checked again when the request reaches the head of the queue.
+or queued are deduplicated while still appearing in the response. A long press leaves out rooms that
+are untidy, blocked or under a standing exclusion, and names them in `why`.
 
 ### Spoken announcements
 
