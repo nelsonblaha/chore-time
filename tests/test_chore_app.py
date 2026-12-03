@@ -3441,6 +3441,51 @@ class RobotLocatorFreshness(unittest.TestCase):
         enough = samples + [dict(samples[0], map_x=2, map_y=2), dict(samples[-1], map_x=8, map_y=8)]
         self.assertTrue(self.loc.calibrated(enough))
 
+    def test_a_loose_or_extrapolated_sensor_fit_is_never_published(self):
+        tight = [{"map_x": x, "map_y": y, "plan_x": 100 + x / 10, "plan_y": 200 + y / 10, "sensor": s_}
+                 for x, y, s_ in ((0, 0, "a"), (1000, 0, "a"), (0, 1000, "b"), (1000, 1000, "b"),
+                                  (200, 300, "a"), (800, 700, "b"))]
+        self.L.M["_plan_samples"] = {self.V: tight}
+        self.L.xy[self.V] = ((500, 500), self.now)
+        x, y, source, _, model = self.L.plan_position(self.V, "Family Room", self.now)
+        self.assertEqual((round(x), round(y), source, model["rms"]), (150, 250, "learned_transform", 0.0))
+        self.L.xy[self.V] = ((5000, 500), self.now)        # far outside anything the fit was learned from
+        self.assertIsNone(self.L.plan_position(self.V, "Family Room", self.now))
+        self.assertEqual(self.L.plan_why[self.V], "robot is outside the area the sensor fit was learned in")
+        loose = [dict(row, plan_x=row["plan_x"] + (400 if i % 2 else -400)) for i, row in enumerate(tight)]
+        self.L.M["_plan_samples"] = {self.V: loose}
+        self.L.xy[self.V] = ((500, 500), self.now)
+        self.assertIsNone(self.L.plan_position(self.V, "Family Room", self.now))
+        self.assertIn("sensor fit too loose", self.L.plan_why[self.V])
+
+    def test_rooms_on_the_drawing_pin_the_fit_and_bound_what_is_published(self):
+        # the drawing is the robot map turned a quarter, mirrored, a tenth the size and shifted
+        to_plan = lambda x, y: (2000 - y / 10, 300 + x / 10)
+        rooms = {"Family Room": (0, 0, 4000, 3000), "Den": (4000, 0, 7000, 3000), "Hall": (0, 3000, 7000, 5000)}
+        cells, outlines = {}, {}
+        for room, (x0, y0, x1, y1) in rooms.items():
+            for x in range(x0, x1, 250):
+                for y in range(y0, y1, 250):
+                    cells["%d,%d" % (x // 250, y // 250)] = {room: 3}
+            corners = [to_plan(x0, y0), to_plan(x1, y0), to_plan(x1, y1), to_plan(x0, y1)]
+            outlines[room] = [[round(a, 1), round(b, 1)] for a, b in corners]
+        self.L.M[self.V] = cells
+        rc = self.g["HOUSE"]["robot_locator"]["robots"][self.V]
+        rc.update(plan_rooms=outlines, plan_floor=[1500, 300, 2000, 1000])
+        self.L.xy[self.V] = ((1000, 2000), self.now)
+        x, y, source, _, model = self.L.plan_position(self.V, "Family Room", self.now)
+        self.assertEqual((round(x), round(y), source), (1800, 400, "room_anchors"))
+        self.assertEqual((model["samples"], model["rooms"]), (3, ["Den", "Family Room", "Hall"]))
+        self.assertLess(model["rms"], 1)
+        self.assertIsNone(self.L.plan_position(self.V, "Den", self.now))            # not in the room it is said to be in
+        self.assertEqual(self.L.plan_why[self.V], "position is outside Den")
+        self.L.xy[self.V] = ((1000, 6000), self.now)                                # the fit puts this off the floor
+        self.assertIsNone(self.L.plan_position(self.V, "Hall", self.now))
+        self.assertEqual(self.L.plan_why[self.V], "position is off the floor drawing")
+        self.L.plan[self.V] = {"x": 9999, "y": 9999, "room": "Hall", "source": "radar", "at": self.now}
+        self.L.xy[self.V] = ((1000, 4000), self.now)
+        self.assertEqual(self.L.plan_position(self.V, "Hall", self.now)[2], "room_anchors")  # a wild direct fix is passed over
+
     def test_one_radar_never_creates_a_global_plan_transform(self):
         self.L.xy[self.V] = ((4, 6), self.now)
         self.L.M["_plan_samples"] = {self.V: [
