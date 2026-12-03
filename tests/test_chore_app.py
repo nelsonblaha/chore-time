@@ -3486,6 +3486,18 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.L.xy[self.V] = ((1000, 4000), self.now)
         self.assertEqual(self.L.plan_position(self.V, "Hall", self.now)[2], "room_anchors")  # a wild direct fix is passed over
 
+    def test_what_the_robot_is_doing_is_published_and_written_on_training_pairs(self):
+        rc = self.g["HOUSE"]["robot_locator"]["robots"][self.V]
+        rc["activity"] = {"status": "sensor.robot_status", "mop_mode": "select.robot_mop_mode"}
+        self.ha["sensor.robot_status"] = lambda: {"state": "cleaning"}
+        self.ha["select.robot_mop_mode"] = lambda: {"state": "unavailable"}
+        doing = self.L.activity(self.V, rc, {"state": "cleaning", "attributes": {"fan_speed": "max"}})
+        self.assertEqual(doing, {"state": "cleaning", "fan": "max", "status": "cleaning", "mop_mode": None})
+        self.L.act[self.V] = doing
+        self.L.train(self.V, "binary_sensor.den_motion", "motion", "Family Room", self.now, reading="on", map_xy=(1, 2))
+        row = json.loads(self.L.training_path.read_text().splitlines()[-1])
+        self.assertEqual(row["activity"], doing)
+
     def test_one_radar_never_creates_a_global_plan_transform(self):
         self.L.xy[self.V] = ((4, 6), self.now)
         self.L.M["_plan_samples"] = {self.V: [

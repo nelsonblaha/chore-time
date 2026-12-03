@@ -35,6 +35,9 @@ fixed points, each room's learned floor against its outline (plan_source room_an
 and mirror), and "plan_floor" ([x0, y0, x1, y1] or an outline) bounds the floor. A drawing position is published only
 when its fit is tight enough, it is on the floor, and it is in or within plan_margin of the room the robot is in;
 otherwise plan_x/plan_y are empty and plan_why says why.
+"activity" ({"status": entity, "mop_mode": entity, ...}) names what else describes what the robot is doing; with its
+state and suction level it is published as `activity` and written on every training pair, so anything that hears or
+senses the robot can be judged against how loud and how wet it was at that moment.
 """
 import json
 import math
@@ -241,6 +244,7 @@ class Locator:
         self.sensorprev = {}    # radar/audio entity -> last normalized reading
         self.plan = {}          # vacuum -> newest direct drawing-coordinate fix
         self.plan_why = {}      # vacuum -> why no drawing position was published this tick
+        self.act = {}           # vacuum -> what the robot is doing this tick (state, suction, mop...): context for every sensor
         self.anchor = {}        # vacuum -> (fitted at, room-anchored model or None)
         self.learned = {}       # vacuum -> when the fused estimate last taught the outlines
         self.plast = {}         # vacuum -> last position call while cleaning
@@ -409,6 +413,15 @@ class Locator:
                 return verdict.get("state") in ("clear", "vacant") and float(valid or 0) > now
         return self.floor_empty(rc, now)
 
+    def activity(self, vac, rc, vs):
+        """What the robot is doing, which decides how loud it is and what a sensor can make of it: its state and
+        suction level, plus any entities named in "activity" ({"status": "sensor.x_status", "mop_mode": ...})."""
+        out = {"state": vs.get("state"), "fan": (vs.get("attributes") or {}).get("fan_speed")}
+        for name, entity in (rc.get("activity") or {}).items():
+            value = self.g["ha_get"](entity, self.tok).get("state")
+            out[str(name)] = None if value in ("unknown", "unavailable") else value
+        return out
+
     def train(self, vac, src, kind, room, at, reading=None, plan=None, map_xy=None):
         """Private append-only sensor/map pairs for reliability and drawing-transform calibration."""
         xy = map_xy
@@ -420,6 +433,8 @@ class Locator:
             return
         row = {"t": round(at, 3), "robot": vac, "map_x": xy[0], "map_y": xy[1],
                "room": room, "sensor": src, "kind": kind, "reading": reading}
+        if self.act.get(vac):
+            row["activity"] = self.act[vac]
         if plan:
             row.update(plan_x=round(plan[0], 2), plan_y=round(plan[1], 2))
             samples = self.M.setdefault("_plan_samples", {}).setdefault(vac, [])
@@ -802,6 +817,7 @@ class Locator:
         for vac, rc in self.cfg.items():
             vs = self.g["ha_get"](vac, self.tok)
             st, since = vs.get("state"), epoch(vs)
+            self.act[vac] = self.activity(vac, rc, vs)
             room_now = self.g["ha_get"](rc["room_sensor"], self.tok).get("state")
             if st == "cleaning" and room_now not in (None, "", "unknown", "unavailable") \
                     and now - self.last.get(vac, 0) >= LEARN_S:
@@ -850,7 +866,7 @@ class Locator:
         xy, seen = loc["xy"], loc["observed_at"]
         attrs = {"friendly_name": rc.get("name", vac.split(".")[1].replace("_", " ").title()) + " room (live)",
                  "icon": "mdi:robot-vacuum", "source": loc["source"], "why": loc["why"] or None,
-                 "robot": st, "robot_changed": int(since) if since else None,
+                 "robot": st, "robot_changed": int(since) if since else None, "activity": self.act.get(vac),
                  "observed_at": int(seen) if seen else None, "expires_at": int(seen + POS_TTL) if seen else None,
                  "x": xy[0] if xy else None, "y": xy[1] if xy else None, "votes": loc["votes"],
                  "held_since": int(loc["held_since"]) if loc.get("held_since") else None,
