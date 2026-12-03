@@ -2891,6 +2891,9 @@ class Vacuum(unittest.TestCase):
             self.now[0] += 16
             seen("Family Room", position_suspect=True)          # a doubted position is no part of the trail
             p.note_route(self.now[0])
+            self.now[0] += 16
+            seen("Family Room", plan_inside=False)              # nor is one in a doorway, beside the room
+            p.note_route(self.now[0])
             record = p.fold_route(["Hall"], "done", "auto", self.now[0])
         self.assertEqual(record["crossed"], ["Living Room"])    # one passing reading of Kitchen or Entry is not a crossing
         self.assertEqual(record["order"], ["Kitchen", "Living Room", "Hall", "Entry"])
@@ -3563,7 +3566,7 @@ class RobotLocatorFreshness(unittest.TestCase):
         self.assertLess(abs(x - 1800) + abs(y - 400), 12)
         self.assertEqual((model["samples"], model["within"], model["covered"]), (560, 1.0, 1.0))
         self.assertLess(abs(model["dock_error"] - 10), 8)                            # the dock was never part of the fit
-        self.assertEqual(self.L.plan_room[self.V], "Family Room")
+        self.assertEqual((self.L.plan_room[self.V], self.L.plan_inside[self.V]), ("Family Room", True))
         # the robot's own map may call this spot something else: the position stands, and the drawing names the room
         self.assertIsNotNone(self.L.plan_position(self.V, "Den", self.now))
         self.assertEqual(self.L.plan_room[self.V], "Family Room")

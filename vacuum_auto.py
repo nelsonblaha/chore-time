@@ -2255,8 +2255,9 @@ class Pilot:
         a = self.get(LOCATOR_SENSOR).get("attributes") or {}
         room, seen = a.get("plan_room"), a.get("plan_at")
         if not room or a.get("plan_source") != "room_outlines" or a.get("position_suspect") \
+                or a.get("plan_inside") is False \
                 or type(seen) not in (int, float) or not 0 <= now - seen <= ROUTE_FRESH_S:
-            return
+            return      # (plan_inside false: in a doorway or a wall's width, which belongs to neither room)
         trail = D.setdefault("trail", [])
         if trail and trail[-1][0] == room:
             if seen > trail[-1][2]:

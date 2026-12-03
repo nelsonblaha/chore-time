@@ -38,7 +38,8 @@ outline, both ways round (plan_source room_outlines; it can only turn, scale, sh
 ([x0, y0, x1, y1] or an outline) bounds the floor, and "dock" ([x, y] on the drawing) places a docked robot and checks
 the fit: plan_model.dock_error is how far the fit puts the dock from where it is drawn. A drawing position is published
 only when enough of the learned floor falls in its own room ("plan_fit_min", 0.7) and it is on the floor; otherwise
-plan_x/plan_y are empty and plan_why says why. `plan_room` is the room the DRAWING puts that position in; the robot's
+plan_x/plan_y are empty and plan_why says why. `plan_room` is the room the DRAWING puts that position in
+(`plan_inside` false when it is only beside that room's outline, in a doorway or a wall's width); the robot's
 own rooms are its own division of the floor, so plan_room and the state can differ, and where they do the drawing's
 room is the one a person would name.
 The room read from the robot's own position is an interpretation, not a fact: `independent_confirmations` counts the
@@ -461,6 +462,7 @@ class Locator:
         self.act = {}           # vacuum -> what the robot is doing this tick (state, suction, mop...): context for every sensor
         self.anchor = {}        # vacuum -> (fitted at, room outline model or None, learned cells it was fitted on)
         self.plan_room = {}     # vacuum -> the room the drawing puts its published position in
+        self.plan_inside = {}   # vacuum -> whether that position is inside the room's outline, not just beside it
         self.dock_read = {}     # vacuum -> when its dock position was last asked for
         self.learned = {}       # vacuum -> when the fused estimate last taught the outlines
         self.plast = {}         # vacuum -> last position call while cleaning
@@ -1026,6 +1028,7 @@ class Locator:
                 d = shapes_distance(outlines, x, y)
                 if best is None or d < best[0]:
                     best = (d, room)
+        self.plan_inside[vac] = bool(best and best[0] == 0)
         return best[1] if best and best[0] <= float(rc.get("plan_margin", PLAN_MARGIN)) else None
 
     def plan_position(self, vac, room, now):
@@ -1271,7 +1274,8 @@ class Locator:
                 self.plan_room[vac] = self.drawn_room(vac, *dock)
             if plan:
                 loc.update(plan_x=round(plan[0], 2), plan_y=round(plan[1], 2), plan_source=plan[2],
-                           plan_at=plan[3], plan_model=plan[4], plan_room=self.plan_room.get(vac))
+                           plan_at=plan[3], plan_model=plan[4], plan_room=self.plan_room.get(vac),
+                           plan_inside=self.plan_inside.get(vac) if self.plan_room.get(vac) else None)
             elif final_room != "unknown":
                 loc["plan_why"] = self.plan_why.get(vac)
             self.publish(vac, rc, loc, st, since, now)
@@ -1299,7 +1303,7 @@ class Locator:
                  "plan_x": loc.get("plan_x"), "plan_y": loc.get("plan_y"),
                  "plan_source": loc.get("plan_source"), "plan_at": int(loc["plan_at"]) if loc.get("plan_at") else None,
                  "plan_model": loc.get("plan_model"), "plan_why": loc.get("plan_why"),
-                 "plan_room": loc.get("plan_room"),
+                 "plan_room": loc.get("plan_room"), "plan_inside": loc.get("plan_inside"),
                  "still_s": loc.get("still_s"), "stalled": loc.get("stalled"),
                  "position_suspect": loc.get("position_suspect"),
                  "carried_from": loc.get("carried_from"), "carried_since": loc.get("carried_since"),
