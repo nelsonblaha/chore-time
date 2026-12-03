@@ -938,8 +938,12 @@ class Locator:
         rooms = (self.M.get("_resp_rooms") or {}).get(vac) or {}
         worst, judged = None, False
         for entity, label in watched.items():
+            got = self.g["ha_get"](entity, self.tok)
             try:
-                value = float(self.g["ha_get"](entity, self.tok).get("state"))
+                value = float(got.get("state"))
+                until = (got.get("attributes") or {}).get("valid_until")
+                if until is not None and float(until) < now:
+                    continue                        # the sensor says its own reading has run out
             except (TypeError, ValueError):
                 continue
             rest = self.M.setdefault("_energy", {}).setdefault(entity, {"base": value, "n": 0})

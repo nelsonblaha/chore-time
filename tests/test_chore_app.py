@@ -3846,6 +3846,13 @@ class RobotLocatorFreshness(unittest.TestCase):
         empty[0] = True
         self.tick(1170)
         self.assertEqual(self.L.M["_resp_rooms"][self.V][E], {"Kitchen": [1, 10]})
+        # a level that says its own reading has run out is not sampled at all
+        self.vac = {"state": "cleaning", "last_changed": self.iso(1200)}
+        level.update(state="50", attributes={"valid_until": 1190})
+        for i, at in enumerate(range(1210, 1260, 10)):
+            self.pos = (9100 + 300 * (i % 6), 10000)
+            self.tick(at)
+        self.assertNotIn(E, self.L.levelrun.get(self.V) or {})
         self.assertEqual(self.L.habit_near(self.V, E, (4, 5)), (1, 10))
         self.assertLess(self.loc.chance_at_least(10, 12, 0.16), 1e-5)
         self.assertGreater(self.loc.chance_at_least(12, 12, 0.5), 1e-4)
