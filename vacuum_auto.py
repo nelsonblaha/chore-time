@@ -1679,6 +1679,11 @@ class Pilot:
                         "sensor": sensor, "observed_at": now}
         return None
 
+    @staticmethod
+    def descent_signal(descent):
+        return {"reason": "confirmed descent awaiting clearance", "reason_code": "confirmed_descent",
+                "since": descent["downstairs_at"], "observed_at": descent["downstairs_at"]}
+
     def presence_pause(self, now, include_path=False):
         """Latch the shared camera/vacuum pause signal through the same quiet debounce used before resuming."""
         risk = self.immediate_presence_risk(now, include_path)
@@ -2818,10 +2823,11 @@ class Pilot:
     def tick(self):
         now = time.time()
         D = self.D
+        descent = vacuum_landing.retained_descent(self, LANDING_PAUSE, now)
         if getattr(self, "operator_hold", None):
             # Keep the run and its queues intact. Update observers without issuing any robot command.
             D.update(occ_quiet_since=None, occ_quiet_floor=now)
-            self.publish_presence_pause(self.presence_pause(now), now)
+            self.publish_presence_pause(self.descent_signal(descent) if descent else self.presence_pause(now), now)
             self.publish({"why": self.operator_hold, "operator_hold": True}, self.get(VAC).get("state"),
                          self.get(ROOM_SENSOR).get("state"))
             self.save()
@@ -2861,14 +2867,18 @@ class Pilot:
         request_run = D.get("run_kind") == "request"
         pause_signal = self.requested_presence_pause(now) if request_run else self.presence_pause(
             now, include_path=ph == "running" and vs == "cleaning" and D.get("run_kind") != "manual")
-        self.publish_presence_pause(pause_signal, now)
         landing = None
         if ph in ("paused", "resuming"):
             landing = vacuum_landing.update(self, LANDING_PAUSE, now, pause_signal, D.get("landing_hold"))
             if landing:
                 D["landing_hold"] = landing
+                if landing.get("downstairs_at") and not descent:
+                    descent = vacuum_landing.retained_descent(self, LANDING_PAUSE, now)
             if landing and landing.get("upstairs") and (pause_signal or {}).get("clearing"):
                 pause_signal = {}
+        if descent:
+            pause_signal = self.descent_signal(descent)
+        self.publish_presence_pause(pause_signal, now)
         quiet_hold = bool(FULL_POWER_VACANCY and ph in ("running", "paused", "resuming")
                           and vs in ("paused", "cleaning") and self.require_quiet(v, now))
         if quiet_hold:
@@ -2905,6 +2915,8 @@ class Pilot:
             if manual:
                 item = manual[0]
                 wait = self.manual_wait(vs, incl, now)
+                if descent and (item.get("attempts") or item.get("created", 0) < descent["downstairs_at"]):
+                    wait = "queued before descent or retrying; waiting for floor clearance"
                 if not wait and item.get("gesture") == "long" and not item.get("native_requested"):
                     holds = self.room_holds(item["rooms"], explicit=False)
                     allowed = [r for r in item["rooms"] if r not in holds]
@@ -2990,7 +3002,7 @@ class Pilot:
                     info["evening_hold_until"] = evening[0]
                 # vacuum.hold: holds set and lifted by hand in the config. Like the evening hold they stop only what
                 # the autopilot would start by itself; the status says why in the hold's own words.
-                standing = self.standing_hold(now)
+                standing = "confirmed descent awaiting clearance" if descent else self.standing_hold(now)
                 info["hold"] = standing
                 if bool(standing) != bool(D.get("standing_hold")):
                     D["standing_hold"] = bool(standing)
@@ -3111,6 +3123,8 @@ class Pilot:
                 info["why"] = "letting the robot's map settle"
             elif hold:
                 info["why"] = "next group waiting: " + hold
+            elif descent and not manual:
+                info["why"] = "next group waiting for confirmed descent clearance"
             elif request_run and not request_next_ready:
                 info["why"] = "requested next room is waiting: " + (next_clearance or {}).get(
                     "why", "room-level clearance unavailable")
@@ -3176,7 +3190,7 @@ class Pilot:
                       (RESUME_QUIET_S, "requested rooms and route clear")) if request_run else \
                 ((0, pause_signal["reason"]) if pause_signal else
                  self.quiet_for(exclude={D.get("cur")} - {None}, held=False))
-            if landing and not landing.get("downstairs_at"):
+            if landing and not descent and not landing.get("downstairs_at"):
                 if not landing.get("upstairs"):
                     q, who = 0, "waiting for a confirmed destination"
                 elif not pause_signal:

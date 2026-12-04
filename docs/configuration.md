@@ -248,3 +248,7 @@ guard that is on is read like this:
 Nothing queued behind a waiting session starts ahead of it. A purchase that never starts still lapses 90
 minutes after it was bought, as before. The TV guard looks every two seconds; renew the receipt before
 `valid_until`, because a receipt that is not fresh only earns the bounded wait.
+
+With `vacuum.landing_pause.retain_descent` enabled, the planner records a confirmed descent in the robot’s own state. It survives docking, lost tracks and service restarts. A new upstairs placement for every identified walker can clear it. An optional `departure_review` entity can supply a verified, named outward crossing for a single walker when `house_vacancy` and fresh empty rosters corroborate it. An unidentified descent requires human clearance. To record explicit clearance, set `landing_pause.clear_descent_at` to the exact `confirmed_descent.downstairs_at` value from that robot’s state and reload. This receipt applies only to that descent. A separate `operator_hold` takes precedence until explicitly removed.
+
+Vacancy requests stay queued during a retained descent. A fresh explicit Clean now can start under its normal room and device checks. Automatic retries wait for clearance. A presence-paused robot can still return to dock on its ordinary timer unless a separate operator hold is active.

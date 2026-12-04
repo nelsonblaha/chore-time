@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest.mock import patch
 
 import test_vacuum_upstairs as fixtures
 
@@ -95,6 +96,105 @@ class LandingPause(unittest.TestCase):
         self.h.S("sensor.robot_location","Bedroom",source="map",observed_at=self.clock[0],expires_at=self.clock[0]+55)
         self.calls()
         self.assertIn("downstairs_at",self.p.D["landing_hold"])
+
+    def confirm_descent(self):
+        self.va.LANDING_PAUSE["retain_descent"] = True
+        self.p.D["landing_hold"]["walkers"] = ["walker"]
+        self.clock[0] += 5
+        self.roster(lower="occupied", lower_person=True)
+        self.calls()
+        return self.p.D["confirmed_descent"]["downstairs_at"]
+
+    def test_descent_survives_track_loss_retry_docking_restart_and_queued_start(self):
+        at = self.confirm_descent()
+        self.h.S("binary_sensor.landing_motion", "off")
+        self.clock[0] = at + 100
+        self.roster([("other", "alpha", at+1)])
+        for phase in ("paused", "resuming"):
+            self.p.D.update(phase=phase, resume_at=at)
+            self.assertNotIn("vacuum.send_command", self.calls())
+            self.assertIn("confirmed_descent", self.p.D)
+        self.clock[0] += self.va.PARK_DOCK_S
+        self.roster()
+        self.assertIn("vacuum.return_to_base", self.calls())
+        self.p.D = json.loads(json.dumps(self.p.D))
+        self.p.D.update(phase="idle", paused_at=0, run_kind=None)
+        self.h.S("vacuum.up", "docked")
+        self.roster([("walker", "alpha", at-1)])
+        self.assertNotIn("script.vacuum_clean_rooms", self.calls())
+        self.assertIn("confirmed_descent", self.p.D)
+        self.roster([("walker", "alpha", at+1)])
+        self.calls()
+        self.assertNotIn("confirmed_descent", self.p.D)
+
+    def test_clearance_matches_only_its_descent_and_operator_hold_wins(self):
+        at = self.confirm_descent()
+        self.va.LANDING_PAUSE["clear_descent_at"] = at-1
+        self.calls()
+        self.assertIn("confirmed_descent", self.p.D)
+        self.p.operator_hold = "human hold"
+        self.va.LANDING_PAUSE["clear_descent_at"] = at
+        self.assertFalse(self.calls())
+        self.assertIn("confirmed_descent", self.p.D)
+        self.p.operator_hold = None
+        self.calls()
+        self.calls()
+        self.assertNotIn("confirmed_descent", self.p.D)
+
+    def test_idle_descent_blocks_requested_vacancy_but_allows_explicit_clean_now(self):
+        self.va.LANDING_PAUSE["retain_descent"] = True
+        self.p.D.update(phase="idle", paused_at=0, run_kind=None)
+        self.h.S("vacuum.up", "docked")
+        self.h.S("binary_sensor.up_cleaning", "off")
+        self.h.S("input_boolean.up_autopilot", "off")
+        self.h.S("input_text.up_requests", "Bath")
+        self.roster([("resident", "entry", self.start)], lower="occupied", lower_person=True)
+        self.calls()
+        self.assertEqual(self.p.D["confirmed_descent"]["walkers"], ["resident"])
+        self.h.S("binary_sensor.landing_motion", "off")
+        self.va.ROOM_LEVEL_REQUESTS = True
+        self.clock[0] += self.va.START_QUIET_S + 1
+        self.roster()
+        with patch.object(self.p, "request_clearance", return_value={"allowed": True, "quiet_s": 99999}):
+            self.assertNotIn("script.vacuum_clean_rooms", self.calls())
+        self.assertEqual(self.h.H["input_text.up_requests"]["state"], "Bath")
+        self.p.button_request({"request_id": "explicit", "gesture": "double", "rooms": ["Bath"]})
+        self.assertIn("script.vacuum_clean_rooms", self.calls())
+        self.assertEqual(self.p.D["run_kind"], "manual")
+        self.assertIn("confirmed_descent", self.p.D)
+
+    def test_retained_descent_blocks_room_level_next_group(self):
+        self.confirm_descent()
+        self.p.D.update(phase="between", run_kind="request", between_since=self.clock[0],
+                        groups=[{"rooms":["Hall"], "mode":"smart_mode"}, {"rooms":["Bath"], "mode":"smart_mode"}],
+                        gi=0)
+        self.h.S("binary_sensor.landing_motion", "off")
+        self.roster()
+        with patch.object(self.p, "request_clearance", return_value={"allowed": True, "quiet_s": 99999}):
+            self.assertNotIn("script.vacuum_clean_rooms", self.calls())
+        self.assertEqual(self.p.D["gi"], 0)
+
+    def test_exit_requires_verified_named_crossing_and_current_empty_house(self):
+        at = self.confirm_descent()
+        self.clock[0] += 60
+        t = self.clock[0]
+        self.va.LANDING_PAUSE.update(departure_review="sensor.review", house_vacancy="sensor.house")
+        self.h.S("sensor.house", "vacant", expires_at=t+20, observed_at=t)
+        self.h.S(fixtures.OCC, "ok", observed_at=t, valid_until=t+60, roster_complete=True,
+                 expected=0, people_min=0, people_max=0, unexplained=0)
+        self.h.S("sensor.tracks", "0", observed_at=t, valid_until=t+60, people=[])
+        receipt = dict(event_id="out", basis="named_outward", outcome="verified", person="walker",
+                       accepted_at=t, event_at=at-1)
+        self.h.S("sensor.review", "ready", last_reconciled_departure=receipt)
+        self.calls()
+        self.assertIn("confirmed_descent", self.p.D)
+        receipt["event_at"] = at+10
+        self.h.H["sensor.tracks"]["attributes"]["observed_at"] = at
+        self.calls()
+        self.assertIn("confirmed_descent", self.p.D)
+        self.h.H["sensor.tracks"]["attributes"]["observed_at"] = t
+        self.calls()
+        self.assertNotIn("confirmed_descent", self.p.D)
 
     def test_native_fault_does_not_dock_or_resume(self):
         self.clock[0]+=800
