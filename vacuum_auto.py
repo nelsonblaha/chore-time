@@ -1769,7 +1769,8 @@ class Pilot:
                     or not isinstance(bounds, dict) or any(type(n) is not int or n != 0 for n in bounds.values())):
                 return False
         return all(isinstance(r, dict) and r.get("people") == [] and r.get("state") in ("clear", "vacant")
-                   and type(r.get("valid_until")) in (int, float) and now < r["valid_until"] <= a["valid_until"]
+                   and type(r.get("valid_until")) in (int, float) and math.isfinite(r["valid_until"])
+                   and a["valid_until"] <= r["valid_until"]
                    for r in rooms.values())
 
     def stair_hold(self, group, robot_room=None, *, check_location=False):

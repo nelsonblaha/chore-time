@@ -33,6 +33,17 @@ class StairVacancy(unittest.TestCase):
             with self.subTest(entity=entity, field=field), patch.dict(self.h.H[entity]["attributes"], {field:value}):
                 self.assertFalse(self.p.house_vacant_for_stairs())
 
+    def test_retained_expiry_is_the_earliest_room_expiry(self):
+        now = self.h.now[0]
+        attrs = self.h.H[fixture.OCC]["attributes"]
+        attrs["rooms"]["lower"]["valid_until"] = now + 90
+        self.assertTrue(self.p.house_vacant_for_stairs())
+        attrs["rooms"]["upper"]["valid_until"] = now - 1
+        self.assertFalse(self.p.house_vacant_for_stairs())
+        attrs["rooms"]["upper"]["valid_until"] = now + 60
+        attrs["valid_until"] = now
+        self.assertFalse(self.p.house_vacant_for_stairs())
+
     def test_occupied_house_holds_only_vacancy_targets_and_preserves_requests(self):
         self.h.S("sensor.house", "occupied")
         self.h.S("input_text.up_requests", '{"Hall": %d}' % self.h.now[0])
