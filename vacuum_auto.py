@@ -280,6 +280,7 @@ class Pilot:
     def __init__(self, g, key="vacuum"):
         self.g = g
         configure(g["HOUSE"][key])
+        self.operator_hold = g["HOUSE"][key].get("operator_hold")
         self.floor = FLOOR
         self.room_cleaning_sensor = g["HOUSE"][key].get("room_cleaning_evidence")
         self.lock = threading.RLock()
@@ -373,6 +374,38 @@ class Pilot:
         return "turbo"
 
     # --- presence from the house's people tracker (vacuum.occupancy) -----------------------------
+    def vacancy_track_doubt(self, attrs, now):
+        """A vacant floor needs independent, fresh placement outside it for each expected person."""
+        entity = OCC.get("vacancy_tracks")
+        if not entity:
+            return None
+        row = self.get(entity)
+        tracks = row.get("attributes") or {}
+        expected = attrs.get("expected")
+        people = tracks.get("people")
+        if (type(expected) is not int or expected < 0 or row.get("state") != str(expected)
+                or not vacuum_landing.fresh(tracks, now) or tracks.get("schema_version") != 1
+                or not isinstance(people, list) or len(people) != expected
+                or attrs.get("people_min") != expected or attrs.get("people_max") != expected
+                or attrs.get("unexplained") != 0):
+            return "floor vacancy has no complete fresh person tracks"
+        floors = attrs.get("floors") or {}
+        here = set((floors.get(OCC["floor"]) or {}).get("rooms") or [])
+        elsewhere = {room for floor, data in floors.items() if floor != OCC["floor"] and data.get("state") == "occupied"
+                     for room in data.get("rooms") or []} - here
+        seen = set()
+        for person in people:
+            if not isinstance(person, dict):
+                return "floor vacancy has an invalid person track"
+            ident = person.get("person_key") or person.get("track")
+            rooms = {r.get("room") for r in person.get("rooms") or [] if isinstance(r, dict)}
+            possible = rooms.union(person.get("possible_rooms") or [])
+            if (not here or not ident or ident in seen or not person.get("confirmed") or not person.get("located")
+                    or not rooms or not possible <= elsewhere or person.get("elsewhere_probability") != 0):
+                return "floor vacancy conflicts with person placement"
+            seen.add(ident)
+        return None
+
     def occ_presence(self, starting=True):
         """(who, sealed rooms): who = why someone counts as on this floor now, or None.
         Fails closed: a stale tracker or an incomplete roster counts as someone there. An occupied room whose doors
@@ -388,7 +421,7 @@ class Pilot:
             return "presence tracker unavailable", set()
         fl = (a.get("floors") or {}).get(OCC["floor"]) or {}
         if fl.get("state") == "vacant":             # the tracker's own floor verdict
-            return None, set()
+            return self.vacancy_track_doubt(a, time.time()), set()
         if fl.get("state") == "unknown" and OCC.get("house_vacancy"):
             whole = self.get(OCC["house_vacancy"])
             expiry = (whole.get("attributes") or {}).get("expires_at")
@@ -396,7 +429,7 @@ class Pilot:
                     and time.time() < expiry <= time.time() + 30
                     and all(type(a.get(k)) is int and a[k] == 0 for k in
                             ("expected", "people_min", "people_max", "unexplained"))):
-                return None, set()
+                return self.vacancy_track_doubt(a, time.time()), set()
         if fl.get("state") != "occupied" or not fl.get("rooms"):            # unknown / missing: someone may be there
             return "floor %s" % (fl.get("state") or "unknown"), set()
         rooms = fl.get("rooms") or []
@@ -635,10 +668,11 @@ class Pilot:
             self._request_clear_snapshot = None
             return {"allowed": False, "quiet_s": 0, "why": "presence tracker is stale or incomplete"}
         floor = (attrs.get("floors") or {}).get(OCC.get("floor")) or {}
-        if floor.get("state") not in ("vacant", "occupied"):
+        doubt = self.vacancy_track_doubt(attrs, now) if floor.get("state") == "vacant" else None
+        if doubt or floor.get("state") not in ("vacant", "occupied"):
             self._request_clear_observed = {}
             self._request_clear_snapshot = None
-            return {"allowed": False, "quiet_s": 0, "why": "floor placement is ambiguous"}
+            return {"allowed": False, "quiet_s": 0, "why": doubt or "floor placement is ambiguous"}
         room_info = attrs.get("rooms") or {}
         observed = self.refresh_clear_observations(room_info, attrs, now)
         if observed is None:
@@ -1167,6 +1201,8 @@ class Pilot:
 
     def button_request(self, body):
         """Apply a physical Clean button press (mark for vacancy, clean now, or cancel), idempotently."""
+        if getattr(self, "operator_hold", None):
+            return {"ok": False, "rooms": [], "why": self.operator_hold}
         gesture = str(body.get("gesture") or "")
         request_id = str(body.get("request_id") or "").strip()[:160]
         supplied = body.get("rooms")
@@ -2782,6 +2818,14 @@ class Pilot:
     def tick(self):
         now = time.time()
         D = self.D
+        if getattr(self, "operator_hold", None):
+            # Keep the run and its queues intact. Update observers without issuing any robot command.
+            D.update(occ_quiet_since=None, occ_quiet_floor=now)
+            self.publish_presence_pause(self.presence_pause(now), now)
+            self.publish({"why": self.operator_hold, "operator_hold": True}, self.get(VAC).get("state"),
+                         self.get(ROOM_SENSOR).get("state"))
+            self.save()
+            return
         if OCC:
             # ha 14821: keep the floor's vacancy clock current on every tick. It used to be cleared only when
             # occ_quiet() ran while someone was there, and the idle tick skips it whenever a presence pause is up. A

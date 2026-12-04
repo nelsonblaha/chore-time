@@ -37,6 +37,33 @@ class VacancyClock(unittest.TestCase):
     def started(self, calls):
         return self.p.D["phase"] == "running" and "script.vacuum_clean_rooms" in calls
 
+    def test_vacant_floor_requires_matching_fresh_tracks(self):
+        now = self.now[0]
+        self.va.OCC["vacancy_tracks"] = "sensor.tracks"
+        attrs = dict(expected=1, people_min=1, people_max=1, unexplained=0, roster_complete=True,
+                     observed_at=now, valid_until=now+60,
+                     floors={"downstairs": {"state": "vacant", "rooms": ["living", "sun"]},
+                             "upstairs": {"state": "occupied", "rooms": ["office"]}})
+        self.S(TRACKER, "ok", **attrs)
+        person = dict(person_key="resident", located=True, confirmed=True, elsewhere_probability=0)
+        for room, possible, expiry, allowed in [
+                ("sun", ["living"], now+60, False), ("office", ["sun"], now+60, False),
+                ("office", ["office"], now-1, False), ("office", ["office"], now+60, True)]:
+            with self.subTest(room=room, possible=possible, expiry=expiry):
+                self.S("sensor.tracks", "1", schema_version=1, observed_at=now-5, valid_until=expiry,
+                       people=[dict(person, rooms=[{"room": room}], possible_rooms=possible)])
+                self.assertEqual(self.p.occ_presence()[0] is None, allowed)
+
+    def test_operator_hold_freezes_run_and_queue(self):
+        self.p.operator_hold = "waiting for explicit clearance"
+        self.floor("vacant")
+        self.p.D.update(phase="paused", manual_queue=[{"id": "pending", "rooms": ["Kitchen"]}])
+        self.S(self.va.VAC, "paused")
+        self.assertFalse(self.tick(700))
+        self.assertEqual(self.p.D["phase"], "paused")
+        self.assertEqual(self.p.D["manual_queue"][0]["id"], "pending")
+        self.assertFalse(self.p.button_request({"gesture": "summon"})["ok"])
+
     def test_a_clock_latched_before_an_occupied_spell_does_not_start_the_next_vacancy_at_once(self):
         va = self.va
         self.S(va.BATTERY, "20")                              # last night: the floor vacant, the robot not ready
