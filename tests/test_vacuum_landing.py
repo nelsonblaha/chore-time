@@ -1,3 +1,4 @@
+import copy
 import json
 import unittest
 from unittest.mock import patch
@@ -12,11 +13,16 @@ class LandingPause(unittest.TestCase):
         self.addCleanup(self.h.tearDown)
         self.p, self.va, self.clock = self.h.p, self.h.va, self.h.now
         self.start = self.clock[0]
-        self.va.LANDING_PAUSE = {"hall_sensors": ["binary_sensor.landing_motion"],
-            "approach_sensors": ["binary_sensor.landing_motion","binary_sensor.stairs_motion"],"approach_rooms":["stairs"],
-            "doors":["binary_sensor.front"],"lower_entries":{"binary_sensor.entry":"Hall"},"segments":["Hall","Bedroom"],
-            "locator":"sensor.robot_location","floor":"downstairs","occupancy":fixtures.OCC,"other_floor":"upstairs",
-            "tracks":"sensor.tracks","transit":["landing","stairs"]}
+        # Built through configure(), so the test sees production's shapes (approach_sensors and doors are sets).
+        self.va.configure(dict(copy.deepcopy(fixtures.UP), floor="downstairs", approach_rooms=["stairs"],
+            approach_sensors=["binary_sensor.landing_motion", "binary_sensor.stairs_motion"],
+            entry_sensors=["binary_sensor.entry"], entry_doors=["binary_sensor.front"],
+            sensors={"binary_sensor.entry": "Hall"},
+            landing_pause={"hall_sensors": ["binary_sensor.landing_motion"], "locator": "sensor.robot_location",
+                           "other_floor": "upstairs", "tracks": "sensor.tracks", "transit": ["landing", "stairs"]}))
+        self.va.LANDING_PAUSE["occupancy"] = fixtures.OCC
+        self.assertIsInstance(self.va.LANDING_PAUSE["approach_sensors"], set)
+        self.assertEqual(self.va.LANDING_PAUSE["lower_entries"], {"binary_sensor.entry": "Hall"})
         self.va.OCC["floor"] = "downstairs"
         self.h.S("binary_sensor.front","off")
         self.h.S("binary_sensor.entry","off")
@@ -127,7 +133,10 @@ class LandingPause(unittest.TestCase):
         self.calls()
         self.assertIn("confirmed_descent", self.p.D)       # no stairs crossing since the descent yet
         self.climb()
-        self.roster([("walker", "alpha", at+1)])
+        self.roster([("walker", "alpha", at+1)])          # an entry from before the crossing does not count
+        self.calls()
+        self.assertIn("confirmed_descent", self.p.D)
+        self.roster([("walker", "alpha", self.clock[0])])
         self.calls()
         self.assertNotIn("confirmed_descent", self.p.D)
 

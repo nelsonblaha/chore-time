@@ -91,7 +91,9 @@ def destination(pilot, hold, config, now):
             names = {str(name).casefold() for name in room["people"]}
             if not names.intersection(str(person.get(k)).casefold() for k in ("person_key", "display_label") if person.get(k)):
                 return None
-            destinations[str(ident)] = type(entered) in (int, float) and hold["downstairs_at"] < entered <= now
+            # Approach PIRs see both floors, so the upstairs entry must also follow the stairs crossing.
+            destinations[str(ident)] = (type(entered) in (int, float) and hold["downstairs_at"] < entered <= now
+                                        and entered >= (hold.get("stairs_after") or now + 1))
         else:
             destinations[str(ident)] = type(entered) in (int, float) and hold["last_hall"] <= entered <= now
     walkers = hold.get("walkers") or list(destinations)
@@ -205,7 +207,8 @@ def retained_descent(pilot, config, now):
     since = hold["downstairs_at"]
     # A tracker can republish a stale upstairs track as confirmed (ha 19552: 12-04 12:28, Ben shown in the Office
     # while downstairs). A return upstairs must cross the stairs, so a sensor there must turn on after the descent.
-    for key in dict.fromkeys(config["hall_sensors"] + config["approach_sensors"]):
+    # configure() gives approach_sensors as a set and hall_sensors as a list.
+    for key in sorted(set(config["hall_sensors"]) | set(config["approach_sensors"])):
         row = pilot.get(key)
         if row.get("state") == "on" and since < changed(row) <= now:
             hold["stairs_after"] = max(hold.get("stairs_after") or 0, changed(row))
