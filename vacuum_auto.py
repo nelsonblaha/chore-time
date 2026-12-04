@@ -1456,7 +1456,7 @@ class Pilot:
     def summon_public(self, vs, incl, now):
         cur, last = self.D.get("summon") or {}, self.D.get("summon_last") or {}
         reply = self.D.get("summon_reply") or {}
-        block = None if cur else self.summon_block(vs, incl, now)
+        block = getattr(self, "operator_hold", None) or (None if cur else self.summon_block(vs, incl, now))
         return {"configured": bool(SUMMON), "place": SUMMON["name"] if SUMMON else None,
                 "state": cur.get("state") or "none", "text": self.summon_text() if cur else "",
                 "confirmed": cur.get("confirmed"),
@@ -3450,6 +3450,7 @@ class Pilot:
     def publish(self, info, vs, room):
         D = self.D
         status = self.segment_status()
+        phase = "held" if info.get("operator_hold") else D["phase"]
         attrs = {"friendly_name": NAME, "icon": "mdi:robot-vacuum",
                  **({"sealed_off": sorted(self.sealed_segments())} if OCC else {}),
                  "entry_events_connected": entry_edges.online,
@@ -3457,7 +3458,7 @@ class Pilot:
                  **({"map_name": MAP_NAME, "map_selected": self.get(MAP_SELECT).get("state"),
                      "map_other": self.other_map()} if MAP_SELECT else {}),
                  "robot": vs, "robot_room": room, **info,
-                 **({"why": self.summon_text()} if D.get("summon") else {}),
+                 **({"why": self.summon_text()} if D.get("summon") and phase != "held" else {}),
                  "summon": self.summon_public(vs, self.get(IN_CLEAN).get("state"), time.time()),
                  "groups": D.get("groups"), "gi": D.get("gi"),
                  "manual_queue": [{"request_id": x.get("id"), "gesture": x.get("gesture"),
@@ -3477,17 +3478,18 @@ class Pilot:
                  "routes_seen": D.get("routes") or {},
                  "suction_now": ((self.get(VAC).get("attributes") or {}).get("fan_speed") or "unknown"
                                  if FULL_POWER_VACANCY else self.tier()),
-                 **({"suction_target": self.tier()} if FULL_POWER_VACANCY else {}), "phase": D["phase"],
+                 **({"suction_target": self.tier()} if FULL_POWER_VACANCY else {}), "phase": phase,
+                 **({"suspended_phase": D["phase"]} if phase == "held" else {}),
                  "last_event": D.get("last_event"), "runs": D["runs"][-5:],
                  "last_run": ("%s: %s" % (datetime.fromtimestamp(D["runs"][-1]["end"]).strftime("%a %H:%M"), D["runs"][-1]["why"])
                               if D["runs"] and D["runs"][-1].get("end") else None),
                  "backoff_until": (datetime.fromtimestamp(D["backoff_until"]).strftime("%a %H:%M")
                                    if D.get("backoff_until", 0) > time.time() else None)}
-        key = json.dumps([D["phase"], attrs], sort_keys=True, default=str)
+        key = json.dumps([phase, attrs], sort_keys=True, default=str)
         if key != self.last_pub or time.time() - D.get("pub_ts", 0) > 300:
             attrs["heartbeat"] = datetime.fromtimestamp(time.time()).astimezone().isoformat(timespec="seconds")   # so HA's last_updated moves
             try:
-                self.g["ha_post_state"](PUBLISH, D["phase"], attrs, self.tok)
+                self.g["ha_post_state"](PUBLISH, phase, attrs, self.tok)
                 self.last_pub, D["pub_ts"] = key, time.time()
             except Exception as ex:  # noqa: BLE001
                 print("vacuum_autopilot publish failed", ex, flush=True)

@@ -63,6 +63,10 @@ class VacancyClock(unittest.TestCase):
         self.assertEqual(self.p.D["phase"], "paused")
         self.assertEqual(self.p.D["manual_queue"][0]["id"], "pending")
         self.assertFalse(self.p.button_request({"gesture": "summon"})["ok"])
+        _, phase, attrs, _ = next(row for row in reversed(self.posts) if row[0] == self.va.PUBLISH)
+        self.assertEqual((phase, attrs["phase"], attrs["suspended_phase"]), ("held", "held", "paused"))
+        self.assertFalse(attrs["summon"]["can_summon"])
+        self.assertEqual(attrs["summon"]["why_not"], self.p.operator_hold)
 
     def test_a_clock_latched_before_an_occupied_spell_does_not_start_the_next_vacancy_at_once(self):
         va = self.va
