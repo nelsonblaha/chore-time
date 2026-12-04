@@ -1528,6 +1528,27 @@ def grocy_chore_userfields(gid, x, more, new=False):
 DOWN = {}   # entity -> when it went unavailable
 
 
+def when_down_reading(e, tok, connect=None, pause=2.0):
+    """-> (the HA state row or {}, down?). An entry "tcp:host:port" is a device judged by whether it accepts a new
+    connection: a screen whose casting has hung keeps its old connections, so Home Assistant goes on calling it fine."""
+    if not str(e).startswith("tcp:"):
+        row = ha_get(e, tok) or {}
+        return row, row.get("state") in (None, "unavailable", "unknown")
+    try:
+        _, host, port = str(e).split(":")
+        port = int(port)
+    except ValueError:
+        return {}, False          # a typo in the config is not a broken device
+    for attempt in range(2):      # one missed connection is a blip, two in a row is a device that is not answering
+        try:
+            (connect or socket.create_connection)((host, port), 4).close()
+            return {}, False
+        except OSError:
+            if not attempt:
+                time.sleep(pause)
+    return {}, True
+
+
 def device_down(ch, now=None):
     now = now or time.time()
     return any(now - DOWN[e] >= float(ch.get("down_min", 10)) * 60 for e in ch.get("when_down") or [] if e in DOWN)
@@ -1549,9 +1570,8 @@ def watch_when_down():
             config = cfg()
             ents = {e for ch in config["chores"] for e in ch.get("when_down") or []}
             for e in ents:
-                row_ = ha_get(e, tok) or {}
-                st_ = row_.get("state")
-                if st_ in (None, "unavailable", "unknown"):
+                row_, down_ = when_down_reading(e, tok)
+                if down_:
                     if e not in DOWN:
                         DOWN[e] = time.time()
                         ilog({"src": "when_down", "entity": e, "state": "down"})
@@ -3478,7 +3498,9 @@ def derive():
     history = sorted(
         list(reports.values()) + [e for e in evs if e["type"] in ("spend", "adjust", "transfer")],
         key=lambda e: e["ts"], reverse=True)
-    tvs = {k: {"name": v["name"], "short": v.get("short") or v["name"].replace(" TV", ""), "icon": v.get("icon", "1f4fa"), **GUARD["status"].get(k, {})} for k, v in TVS.items()} if "TVS" in globals() else {}
+    tvs = {k: {"name": v["name"], "short": v.get("short") or v["name"].replace(" TV", ""), "icon": v.get("icon", "1f4fa"),
+               **({"start_hint": str(v["start_hint"])[:200]} if v.get("start_hint") else {}),   # what to do first when it is off
+               **GUARD["status"].get(k, {})} for k, v in TVS.items()} if "TVS" in globals() else {}
     if "TVS" in globals():
         try:
             kid_order_ = {kid_["id"]: i for i, kid_ in enumerate(c["kids"])}
@@ -7495,6 +7517,7 @@ class H(BaseHTTPRequestHandler):
 
 
 # ---- launchers: HA input_button press -> CATT cast of the kid UI to a Hub ----
+import socket
 import subprocess
 LAUNCHERS = {k: (v["ip"], v.get("path", "/")) for k, v in (HOUSE.get("launchers") or {}).items()}   # HA button -> cast a page
 SELF_URL = os.environ.get("CHORE_SELF_URL", HOUSE.get("public_url") or "http://localhost:%d" % PORT)   # how Hubs/TVs reach us
@@ -7515,8 +7538,12 @@ def cast(ip, path):
         if hub_showing_chores(ip) or ip in [t["ip"] for t in TVS.values()]:
             subprocess.run([CATT, "-d", ip, "stop"], timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             time.sleep(2)
-        subprocess.run([CATT, "-d", ip, "cast_site", url], timeout=60,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sent = subprocess.run([CATT, "-d", ip, "cast_site", url], timeout=60,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if sent.returncode:       # a screen that refuses the page used to fail without a word
+            print("cast failed", ip, "catt exit", sent.returncode, (sent.stderr or "").strip()[-160:], flush=True)
+            ilog({"src": "cast", "ip": ip, "action": "failed", "exit": sent.returncode})
+            return False
         if path.startswith("/") and not path.startswith("/tv"):
             # The server mute also protects stale/cached kid pages which have not received the state flag yet.
             subprocess.run([CATT, "-d", ip, "volume", str(HUB_VOLUME if sound_enabled() else 0)], timeout=20,

@@ -2174,6 +2174,16 @@ class TvClocks(Case):
         self.assertFalse(g["armed"])
         self.assertAlmostEqual(g["until"], began + 30 * 60, delta=2)
 
+    def test_a_tv_that_needs_a_hand_says_so_to_the_child_who_bought_time_on_it(self):
+        self.assertNotIn("start_hint", self.app.state()["tv"]["tvs"]["livingroom"])
+        self.s.TVS["livingroom"]["start_hint"] = "Unplug it, count to ten, plug it back in."
+        self.addCleanup(self.s.TVS["livingroom"].pop, "start_hint", None)
+        self.assertEqual(self.app.state()["tv"]["tvs"]["livingroom"]["start_hint"],
+                         "Unplug it, count to ten, plug it back in.")
+        page = (REPO / "static" / "kids.html").read_text()      # shown only while the TV is not seen on, and escaped
+        self.assertIn('function startHint(t){return !!(t&&t.start_hint&&(!t.what||t.what==="off"))}', page)
+        self.assertIn("safeText(tvNow.start_hint)", page)
+
     def test_queued_purchases_lock_back_to_back(self):
         e1 = self.spend("max", "show")
         self.app.event(type="tv_started", ref=e1["id"], tv="livingroom", what="stream")
@@ -5470,6 +5480,30 @@ class FixItJobs(Case):
         self.assertNotIn("plug", self.visible())                       # a blip
         self.s.DOWN["binary_sensor.sensor"] = time.time() - 700
         self.assertIn("plug", self.visible())
+
+    def test_a_screen_is_judged_by_whether_it_takes_a_new_connection(self):
+        tried = []
+
+        def refuses(addr, timeout):
+            tried.append(addr)
+            raise OSError("timed out")
+
+        class Open:
+            def close(self):
+                pass
+        read = self.s.when_down_reading
+        self.assertEqual(read("tcp:10.0.0.9:8009", "tok", connect=refuses, pause=0), ({}, True))
+        self.assertEqual(tried, [("10.0.0.9", 8009)] * 2)                                  # one miss is a blip: it asks twice
+        self.assertEqual(read("tcp:10.0.0.9:8009", "tok", connect=lambda a, t: Open(), pause=0), ({}, False))
+        flaky = iter([OSError("blip"), None])
+
+        def once(addr, timeout):
+            got = next(flaky)
+            if got:
+                raise got
+            return Open()
+        self.assertEqual(read("tcp:10.0.0.9:8009", "tok", connect=once, pause=0), ({}, False))
+        self.assertEqual(read("tcp:not-a-port", "tok", connect=refuses, pause=0), ({}, False))   # a typo breaks nothing
 
     def test_every_fix_earns_a_trophy(self):
         self.s.DOWN["binary_sensor.sensor"] = time.time() - 700
