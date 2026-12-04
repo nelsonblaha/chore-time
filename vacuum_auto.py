@@ -3225,7 +3225,8 @@ class Pilot:
                 q, age = RESUME_QUIET_S, RESUME_QUIET_S
             fault = self.robot_fault()
             if vs == "paused":
-                reason = (pause_signal or {}).get("reason") or (D.get("pauses") or [{}])[-1].get("who")
+                reason = ((pause_signal or {}).get("reason") or (D.get("pauses") or [{}])[-1].get("who")
+                          or "waiting for a quiet floor before resuming")
                 activity = {"status": "planner_pause", "reason": reason, "return_at": None}
                 if (pause_signal or {}).get("reason_code"):
                     activity["status"] = "presence_pause"
@@ -3595,7 +3596,8 @@ class Pilot:
                  "backoff_until": (datetime.fromtimestamp(D["backoff_until"]).strftime("%a %H:%M")
                                    if D.get("backoff_until", 0) > time.time() else None)}
         key = json.dumps([phase, attrs], sort_keys=True, default=str)
-        heartbeat_s = 30 if activity["status"] not in ("inactive", "held") else 300
+        # The fast heartbeat serves a visible countdown only; an open-ended state would flood the recorder.
+        heartbeat_s = 30 if activity.get("return_at") else 300
         if key != self.last_pub or time.time() - D.get("pub_ts", 0) > heartbeat_s:
             attrs["heartbeat"] = datetime.fromtimestamp(time.time()).astimezone().isoformat(timespec="seconds")   # so HA's last_updated moves
             try:

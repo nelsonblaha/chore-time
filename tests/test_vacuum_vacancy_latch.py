@@ -308,3 +308,69 @@ class UpstairsVacancyClock(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PauseActivityCadence(unittest.TestCase):
+    """ha 19340: only a pause with a return deadline gets the 30 s heartbeat, and that deadline is real."""
+    tearDown = fixture.Vacuum.tearDown
+    S = fixture.Vacuum.S
+    tick = fixture.Vacuum.tick
+
+    def setUp(self):
+        fixture.Vacuum.setUp(self)
+        frozen = self.p.segment_status()        # never-cleaned rooms publish next_due = now; hold it still
+        self.p.segment_status = lambda: frozen
+
+    def pubs(self):
+        return [r for r in self.posts if r[0] == self.va.PUBLISH]
+
+    def reposts_after(self, info, vs, offset):
+        t0 = self.now[0]
+        self.p.last_pub, self.p.D["pub_ts"] = None, 0
+        self.p.publish(dict(info), vs, "Hall")
+        n = len(self.pubs())
+        self.now[0] = t0 + offset
+        self.p.publish(dict(info), vs, "Hall")
+        self.now[0] = t0
+        return len(self.pubs()) > n
+
+    def test_only_a_countdown_gets_the_fast_heartbeat(self):
+        countdown = {"status": "presence_pause", "reason": "x", "return_at": self.now[0] + 600}
+        cases = [("countdown", "paused", {"why": "p", "pause_activity": countdown}, "paused", True),
+                 ("planner pause", "paused", {"why": "planner paused"}, "paused", False),
+                 ("external pause", "idle", {"why": "paused by hand"}, "paused", False),
+                 ("cancelled", "cancelled", {"why": "cancelled"}, "returning", False),
+                 ("idle", "idle", {}, "docked", False)]
+        for name, phase, info, vs, fast in cases:
+            with self.subTest(name):
+                self.p.D.update(phase=phase, paused_at=self.now[0])
+                self.assertFalse(self.reposts_after(info, vs, 29))
+                self.assertEqual(self.reposts_after(info, vs, 31), fast)
+                self.assertTrue(self.reposts_after(info, vs, 301))
+
+    def run_pause(self, motion, n=70):
+        t0 = self.now[0]
+        approach = sorted(self.va.APPROACH_SENSORS)[0]
+        self.p.D.update(phase="paused", paused_at=t0, cur="Family Room", gi=0, pauses=[],
+                        groups=[{"mode": "vacuum", "rooms": ["Family Room"]}])
+        self.S(self.va.VAC, "paused")
+        seen, dock_at = [], None
+        for i in range(n):
+            self.S(approach, "on" if motion((i + 1) * 10) else "off", 0)
+            calls = self.tick(10)
+            seen.append(self.pubs()[-1][2].get("pause_activity") or {})
+            if "vacuum.return_to_base" in calls and dock_at is None:
+                dock_at = self.now[0]
+        return t0, seen, dock_at
+
+    def test_a_presence_pause_publishes_the_deadline_the_dock_command_keeps(self):
+        t0, seen, dock_at = self.run_pause(lambda el: True)
+        deadlines = {a["return_at"] for a in seen if a.get("return_at") is not None}
+        self.assertEqual(deadlines, {t0 + self.va.PARK_DOCK_S})
+        self.assertEqual(dock_at, t0 + self.va.PARK_DOCK_S)
+
+    def test_a_cleared_signal_still_names_a_reason(self):
+        _, seen, _ = self.run_pause(lambda el: el < 200, n=40)
+        paused = [a for a in seen if a.get("status") in ("presence_pause", "planner_pause")]
+        self.assertIn("planner_pause", {a["status"] for a in paused})
+        self.assertTrue(all(a.get("reason") for a in paused))
