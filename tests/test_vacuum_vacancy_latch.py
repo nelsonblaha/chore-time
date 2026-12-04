@@ -306,8 +306,6 @@ class UpstairsVacancyClock(unittest.TestCase):
         self.assertTrue(self.launched(self.tick()))
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class PauseActivityCadence(unittest.TestCase):
@@ -374,3 +372,7 @@ class PauseActivityCadence(unittest.TestCase):
         paused = [a for a in seen if a.get("status") in ("presence_pause", "planner_pause")]
         self.assertIn("planner_pause", {a["status"] for a in paused})
         self.assertTrue(all(a.get("reason") for a in paused))
+
+
+if __name__ == "__main__":
+    unittest.main()
