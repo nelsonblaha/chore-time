@@ -67,6 +67,23 @@ class VacancyClock(unittest.TestCase):
         self.assertEqual((phase, attrs["phase"], attrs["suspended_phase"]), ("held", "held", "paused"))
         self.assertFalse(attrs["summon"]["can_summon"])
         self.assertEqual(attrs["summon"]["why_not"], self.p.operator_hold)
+        # A hold suspends a paused run, but it is not that pause: no countdown, an explicit held label.
+        self.assertEqual(attrs["pause_activity"], {"status": "held", "label": "Held by operator",
+                                                   "reason": self.p.operator_hold, "return_at": None})
+
+    def test_pause_activity_outside_a_hold(self):
+        self.floor("vacant")
+        self.p.publish({"why": "planner paused"}, "paused", None)
+        _, phase, attrs, _ = self.posts[-1]
+        self.assertEqual((phase, attrs["pause_activity"]["status"]), ("idle", "external_pause"))
+        self.p.D["phase"] = "paused"
+        self.p.publish({"why": "planner paused"}, "paused", None)
+        attrs = self.posts[-1][2]
+        self.assertEqual(attrs["pause_activity"], {"status": "planner_pause", "reason": "planner paused",
+                                                   "return_at": None})
+        self.p.D["phase"] = "idle"
+        self.p.publish({}, "docked", None)
+        self.assertEqual(self.posts[-1][2]["pause_activity"]["status"], "inactive")
 
     def test_a_clock_latched_before_an_occupied_spell_does_not_start_the_next_vacancy_at_once(self):
         va = self.va

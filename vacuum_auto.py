@@ -3224,6 +3224,18 @@ class Pilot:
                 # unresolved landing interval never counted toward a docking timeout.
                 q, age = RESUME_QUIET_S, RESUME_QUIET_S
             fault = self.robot_fault()
+            if vs == "paused":
+                reason = (pause_signal or {}).get("reason") or (D.get("pauses") or [{}])[-1].get("who")
+                activity = {"status": "planner_pause", "reason": reason, "return_at": None}
+                if (pause_signal or {}).get("reason_code"):
+                    activity["status"] = "presence_pause"
+                    # Only the occupied/uncertain countdown branch below authorizes this deadline.
+                    if not fault and not (landing and not landing.get("downstairs_at")) and not pause_signal.get("clearing"):
+                        activity["return_at"] = (landing or {}).get("downstairs_at") or D["paused_at"]
+                        activity["return_at"] += PARK_DOCK_S
+                if fault:
+                    activity["reason"] = "robot fault: " + str(fault)
+                info["pause_activity"] = activity
             if vs in ("returning", "docked"):
                 D["phase"] = "docking"
                 self.log("sent_home_elsewhere", robot_in=D.get("cur"))
@@ -3532,6 +3544,22 @@ class Pilot:
         D = self.D
         status = self.segment_status()
         phase = "held" if info.get("operator_hold") else D["phase"]
+        activity = info.get("pause_activity") if phase == "paused" else None
+        if phase == "held":
+            # An operator hold has no return deadline: it lasts until the operator lifts it.
+            activity = {"status": "held", "label": "Held by operator", "reason": info.get("why"),
+                        "return_at": None}
+        elif activity is None:
+            if D["phase"] == "cancelled":
+                state = "cancelled"
+            elif vs == "paused" and D["phase"] in ("idle", "running"):
+                state = "external_pause"
+            elif D["phase"] == "paused":
+                state = "planner_pause"
+            else:
+                state = "inactive"
+            activity = {"status": state, "reason": info.get("why") if state != "inactive" else None, "return_at": None}
+        info["pause_activity"] = activity
         attrs = {"friendly_name": NAME, "icon": "mdi:robot-vacuum",
                  **({"sealed_off": sorted(self.sealed_segments())} if OCC else {}),
                  "entry_events_connected": entry_edges.online,
@@ -3567,7 +3595,8 @@ class Pilot:
                  "backoff_until": (datetime.fromtimestamp(D["backoff_until"]).strftime("%a %H:%M")
                                    if D.get("backoff_until", 0) > time.time() else None)}
         key = json.dumps([phase, attrs], sort_keys=True, default=str)
-        if key != self.last_pub or time.time() - D.get("pub_ts", 0) > 300:
+        heartbeat_s = 30 if activity["status"] not in ("inactive", "held") else 300
+        if key != self.last_pub or time.time() - D.get("pub_ts", 0) > heartbeat_s:
             attrs["heartbeat"] = datetime.fromtimestamp(time.time()).astimezone().isoformat(timespec="seconds")   # so HA's last_updated moves
             try:
                 self.g["ha_post_state"](PUBLISH, phase, attrs, self.tok)
