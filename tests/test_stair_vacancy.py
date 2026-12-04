@@ -27,6 +27,7 @@ class StairVacancy(unittest.TestCase):
         for entity, field, value in [
                 ("sensor.house", "pending_inputs", ["door"]), ("sensor.house", "expires_at", now-1),
                 ("sensor.tracks", "observed_at", now-4), ("sensor.tracks", "people", [{"located": True}]),
+                (fixture.OCC, "floors", ["upstairs"]), (fixture.OCC, "rooms", {"upper": None, "lower": []}),
                 (fixture.OCC, "people_max", 1), (fixture.OCC, "floors", {"upstairs": {"state": "vacant"}}),
                 (fixture.OCC, "rooms", {"entry": {"state":"occupied", "people":["Resident"]}})]:
             with self.subTest(entity=entity, field=field), patch.dict(self.h.H[entity]["attributes"], {field:value}):

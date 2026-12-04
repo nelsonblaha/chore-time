@@ -1753,18 +1753,24 @@ class Pilot:
                 or not all(row.get("schema_version") == 1 and vacuum_landing.fresh(row, now)
                            and row["observed_at"] >= began for row in (a, t))):
             return False
-        floors = a.get("floors") or {}
-        return (a.get("roster_complete") is True and t.get("people") == []
-                and all(type(row.get(k)) is int and row[k] == 0 for row in (a, t)
-                        for k in ("expected", "people_min", "people_max"))
-                and a.get("unexplained") == 0 and {"upstairs", "downstairs"} <= floors.keys()
-                and all(f.get("state") == "vacant" and f.get("rooms")
-                        and all(type(n) is int and n == 0 for n in (f.get("occupancy_bounds") or {}).values())
-                        for f in floors.values())
-                and all(key in (a.get("rooms") or {}) for f in floors.values() for key in f["rooms"])
-                and all(r.get("people") == [] and r.get("state") in ("clear", "vacant")
-                        and type(r.get("valid_until")) in (int, float) and now < r["valid_until"] <= a["valid_until"]
-                        for r in (a.get("rooms") or {}).values()))
+        floors, rooms = a.get("floors"), a.get("rooms")
+        if (a.get("roster_complete") is not True or t.get("people") != []
+                or not all(type(row.get(k)) is int and row[k] == 0 for row in (a, t)
+                           for k in ("expected", "people_min", "people_max"))
+                or type(a.get("unexplained")) is not int or a["unexplained"] != 0
+                or not isinstance(floors, dict) or not {"upstairs", "downstairs"} <= floors.keys()
+                or not isinstance(rooms, dict)):
+            return False
+        for floor in floors.values():
+            if not isinstance(floor, dict) or floor.get("state") != "vacant":
+                return False
+            names, bounds = floor.get("rooms"), floor.get("occupancy_bounds", {})
+            if (not isinstance(names, list) or not names or not all(isinstance(k, str) and k in rooms for k in names)
+                    or not isinstance(bounds, dict) or any(type(n) is not int or n != 0 for n in bounds.values())):
+                return False
+        return all(isinstance(r, dict) and r.get("people") == [] and r.get("state") in ("clear", "vacant")
+                   and type(r.get("valid_until")) in (int, float) and now < r["valid_until"] <= a["valid_until"]
+                   for r in rooms.values())
 
     def stair_hold(self, group, robot_room=None, *, check_location=False):
         rule = OCC.get("stair_vacancy") or {}
