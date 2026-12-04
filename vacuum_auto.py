@@ -798,16 +798,17 @@ class Pilot:
         return risk if risk and risk.get("reason_code") in {
             "approach_motion", "approach_sensor_unavailable", "entry_door", "approach_room"} else None
 
-    def route_evidence(self, now):
+    def route_evidence(self, now, sensor=None):
         """Fresh, quality-scored robot-room evidence, when this floor has a richer locator.
 
         The legacy enum room sensor is still the compatibility input.  The richer sensor says how it obtained a
         room and whether the robot was moving or stopped when it did.  A room seen only after our pause may clear
         the route for one resume attempt, but it is not proof that the locator will survive motion again.
         """
-        if not ROUTE_EVIDENCE_SENSOR:
+        sensor = sensor or ROUTE_EVIDENCE_SENSOR
+        if not sensor:
             return None
-        raw = self.get(ROUTE_EVIDENCE_SENSOR)
+        raw = self.get(sensor)
         attrs = raw.get("attributes") or {}
         room, source, robot = raw.get("state"), attrs.get("source"), attrs.get("robot")
         confidence, observed, expires = attrs.get("confidence"), attrs.get("observed_at"), attrs.get("expires_at")
@@ -1727,6 +1728,56 @@ class Pilot:
             full = False
         return full and now - epoch(self.get(VAC)) >= LEFTOVER_S
 
+    def house_vacant_for_stairs(self):
+        """Require agreement from the house vacancy producer, both floors and the person roster."""
+        rule = OCC["stair_vacancy"]
+        house = self.get(rule["house"])
+        h = house.get("attributes") or {}
+        if house.get("state") != "vacant" or h.get("missing_inputs") != [] or h.get("pending_inputs") != []:
+            return False
+        occupancy = self.get(OCC["sensor"])
+        tracks = self.get(rule["tracks"])
+        a, t = occupancy.get("attributes") or {}, tracks.get("attributes") or {}
+        now = time.time()
+        observed = h.get("observed_at")
+        if isinstance(observed, str):
+            try:
+                observed = datetime.fromisoformat(observed).timestamp()
+            except (ValueError, OverflowError):
+                return False
+        expires = h.get("expires_at")
+        began = epoch(house)
+        if (type(observed) not in (float, int) or type(expires) not in (float, int)
+                or not 0 < began <= observed <= now < expires <= observed + 30
+                or occupancy.get("state") != "ok" or tracks.get("state") != "0"
+                or not all(row.get("schema_version") == 1 and vacuum_landing.fresh(row, now)
+                           and row["observed_at"] >= began for row in (a, t))):
+            return False
+        floors = a.get("floors") or {}
+        return (a.get("roster_complete") is True and t.get("people") == []
+                and all(type(row.get(k)) is int and row[k] == 0 for row in (a, t)
+                        for k in ("expected", "people_min", "people_max"))
+                and a.get("unexplained") == 0 and {"upstairs", "downstairs"} <= floors.keys()
+                and all(f.get("state") == "vacant" and f.get("rooms")
+                        and all(type(n) is int and n == 0 for n in (f.get("occupancy_bounds") or {}).values())
+                        for f in floors.values())
+                and all(key in (a.get("rooms") or {}) for f in floors.values() for key in f["rooms"])
+                and all(r.get("people") == [] and r.get("state") in ("clear", "vacant")
+                        and type(r.get("valid_until")) in (int, float) and now < r["valid_until"] <= a["valid_until"]
+                        for r in (a.get("rooms") or {}).values()))
+
+    def stair_hold(self, group, robot_room=None, *, check_location=False):
+        rule = OCC.get("stair_vacancy") or {}
+        if self.D.get("run_kind") == "manual" or not rule:
+            return False
+        targets = set(group.get("rooms") or []) | {robot_room}
+        affected = group.get("mode") == "whole_floor" or targets.intersection(rule["segments"])
+        if check_location and not affected:
+            evidence = self.route_evidence(time.time(), LOCATOR_SENSOR)
+            located = evidence and evidence["valid"]
+            affected = (located and evidence["room"] in rule["segments"]) or (robot_room not in SEGMENTS and not located)
+        return bool(affected) and not self.house_vacant_for_stairs()
+
     def eligible(self):
         sealed = self.sealed_segments()
         status = self.segment_status()
@@ -1928,6 +1979,14 @@ class Pilot:
                                transit_block_kind=first["kind"])
                 row.pop("explore", None)
         self.learned_route_blocks(out, self.route_barriers(out))
+        rule = OCC.get("stair_vacancy")
+        if rule and getattr(self, "_stairs_status_vacancy", None) is None:
+            self._stairs_status_vacancy = self.house_vacant_for_stairs()
+        if rule and not self._stairs_status_vacancy:
+            for seg in rule["segments"]:
+                if seg in out:
+                    out[seg].update(eligible=False, explore=False, vacancy_hold="whole_house",
+                                    why="stair-adjacent room waits for confirmed whole-house vacancy")
         return out
 
     def route_barriers(self, status):
@@ -2291,6 +2350,9 @@ class Pilot:
 
     def launch(self, now):
         gr = self.D["groups"][self.D["gi"]]
+        if self.stair_hold(gr):
+            self.finish("stair-adjacent room waiting for whole-house vacancy", now)
+            return
         if gr["mode"] == "whole_floor":
             # the robot's own start cleans whatever map it has loaded: only ever on ours, read back just now
             if not self.map_verified():
@@ -2823,6 +2885,7 @@ class Pilot:
     def tick(self):
         now = time.time()
         D = self.D
+        self._stairs_status_vacancy = None
         descent = vacuum_landing.retained_descent(self, LANDING_PAUSE, now)
         if getattr(self, "operator_hold", None):
             # Keep the run and its queues intact. Update observers without issuing any robot command.
@@ -2878,6 +2941,10 @@ class Pilot:
                 pause_signal = {}
         if descent:
             pause_signal = self.descent_signal(descent)
+        if ph in ("running", "paused", "resuming") and D.get("groups") and self.stair_hold(
+                D["groups"][D["gi"]], room, check_location=vs in ("cleaning", "paused")):
+            pause_signal = {"reason_code": "stairs_need_empty_house", "observed_at": now,
+                            "reason": "stair-adjacent room waits for confirmed whole-house vacancy"}
         self.publish_presence_pause(pause_signal, now)
         quiet_hold = bool(FULL_POWER_VACANCY and ph in ("running", "paused", "resuming")
                           and vs in ("paused", "cleaning") and self.require_quiet(v, now))
@@ -3123,6 +3190,8 @@ class Pilot:
                 info["why"] = "letting the robot's map settle"
             elif hold:
                 info["why"] = "next group waiting: " + hold
+            elif self.stair_hold(next_group):
+                info["why"] = "next stair-adjacent room waits for whole-house vacancy"
             elif descent and not manual:
                 info["why"] = "next group waiting for confirmed descent clearance"
             elif request_run and not request_next_ready:
@@ -3178,9 +3247,9 @@ class Pilot:
                     and self.route_resume_blocked():
                 info["why"] = "paused: route location appeared only while stopped; not repeating the resume loop"
             elif vs == "paused" and min(q, age) >= RESUME_QUIET_S:
-                self.resume_mission()
-                D.update(phase="resuming", resume_at=now)
-                self.log("resume")
+                if self.resume_mission():
+                    D.update(phase="resuming", resume_at=now)
+                    self.log("resume")
             elif age >= PARK_DOCK_S:
                 self.call("vacuum.return_to_base", {"entity_id": VAC})
                 D["phase"] = "docking"
@@ -3213,9 +3282,9 @@ class Pilot:
                 D["phase"] = "running"
             elif now - D.get("resume_at", now) > 30:
                 if vs == "paused" and not D.get("resume_fallback") and not self.map_conflict():
-                    self.resume_mission()
-                    D.update(resume_fallback=True, resume_at=now)
-                    self.log("resume_retry")
+                    if self.resume_mission():
+                        D.update(resume_fallback=True, resume_at=now)
+                        self.log("resume_retry")
                 else:
                     self.call("vacuum.return_to_base", {"entity_id": VAC})
                     D["phase"] = "docking"
@@ -3386,10 +3455,15 @@ class Pilot:
     def resume_mission(self):
         """continue the robot's paused mission: through HA's dispatcher when this robot has one (it re-checks the map
         and the paused state and never switches maps), else the robot's own resume command"""
+        if OCC.get("stair_vacancy") and self.D.get("groups") and self.stair_hold(
+                self.D["groups"][self.D["gi"]], self.get(ROOM_SENSOR).get("state"), check_location=True):
+            return False
         if DISPATCH:
             self.call(DISPATCH, {"resume_only": True})
         else:
             self.call("vacuum.send_command", {"entity_id": VAC, "command": "resume_segment_clean"})
+
+        return True
 
     def map_verified(self):
         """the robot reports our map loaded right now (exact option written, compared without padding)"""
