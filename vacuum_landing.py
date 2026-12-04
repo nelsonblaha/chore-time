@@ -203,9 +203,16 @@ def retained_descent(pilot, config, now):
     if not hold or getattr(pilot, "operator_hold", None):
         return hold
     since = hold["downstairs_at"]
+    # A tracker can republish a stale upstairs track as confirmed (ha 19552: 12-04 12:28, Ben shown in the Office
+    # while downstairs). A return upstairs must cross the stairs, so a sensor there must turn on after the descent.
+    for key in dict.fromkeys(config["hall_sensors"] + config["approach_sensors"]):
+        row = pilot.get(key)
+        if row.get("state") == "on" and since < changed(row) <= now:
+            hold["stairs_after"] = max(hold.get("stairs_after") or 0, changed(row))
     if config.get("clear_descent_at") == since:
         reason = "explicit clearance"
-    elif not hold.get("unidentified") and destination(pilot, hold, config, now) == "upstairs":
+    elif (not hold.get("unidentified") and hold.get("stairs_after")
+          and destination(pilot, hold, config, now) == "upstairs"):
         reason = "witnessed upstairs return"
     elif not hold.get("unidentified") and verified_exit(pilot, config, hold, now):
         reason = "verified outward crossing and empty house"

@@ -125,6 +125,34 @@ class LandingPause(unittest.TestCase):
         self.assertIn("confirmed_descent", self.p.D)
         self.roster([("walker", "alpha", at+1)])
         self.calls()
+        self.assertIn("confirmed_descent", self.p.D)       # no stairs crossing since the descent yet
+        self.climb()
+        self.roster([("walker", "alpha", at+1)])
+        self.calls()
+        self.assertNotIn("confirmed_descent", self.p.D)
+
+    def climb(self):
+        """The stairs sensor fires after the descent, then goes quiet."""
+        self.h.S("binary_sensor.stairs_motion", "on")
+        self.calls()
+        self.clock[0] += 30
+        self.h.S("binary_sensor.stairs_motion", "off")
+
+    def test_a_stale_upstairs_track_does_not_clear_a_descent(self):
+        """ha 19552: 12-04 12:28 the tracker republished Ben confirmed in the Office while he was downstairs."""
+        at = self.confirm_descent()
+        self.h.S("binary_sensor.landing_motion", "off")
+        self.h.S("binary_sensor.stairs_motion", "off")
+        self.clock[0] = at + 200
+        # The worst case: the republished track carries a fresh entry time and the floor reads vacant.
+        for lower in ("unknown", "vacant"):
+            with self.subTest(lower=lower):
+                self.roster([("walker", "alpha", at+190)], lower=lower)
+                self.calls()
+                self.assertIn("confirmed_descent", self.p.D)
+        self.climb()
+        self.roster([("walker", "alpha", at+225)])
+        self.calls()
         self.assertNotIn("confirmed_descent", self.p.D)
 
     def test_clearance_matches_only_its_descent_and_operator_hold_wins(self):
