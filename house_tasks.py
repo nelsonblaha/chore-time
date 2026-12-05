@@ -80,6 +80,53 @@ def is_here(item, room, floor_of):
     return room in rooms or room in {floor_of.get(r) for r in rooms}
 
 
+def room_graph(path):
+    """HA's room passage graph (the vacuum's): {room: {neighbour, ...}}, aliases folded, stairs included."""
+    data = json.loads(open(path).read())
+    alias = data.get("aliases") or {}
+    norm = lambda r: alias.get(r, r)
+    adj = {norm(r): set() for r in data.get("floors") or {}}
+    for edge in data.get("passages") or []:
+        a, b = norm(edge["a"]), norm(edge["b"])
+        if a != b:
+            adj.setdefault(a, set()).add(b)
+            adj.setdefault(b, set()).add(a)
+    return adj, norm
+
+
+def room_id(name, room_ids):
+    """A Grocy room name as an HA graph room id: house.json room_ids first, else 'Kids' Bedroom' -> kids_bedroom."""
+    if name in room_ids:
+        return room_ids[name]
+    return "".join(c for c in name.casefold().replace(" ", "_") if c.isalnum() or c == "_")
+
+
+def in_reach(item, screen_room, graph, prox, now):
+    """Ben 12-05: an overdue chore shows on a screen only once the screen's room is within its reach. Reach starts at
+    the chore's start rooms (house.json proximity.start_rooms[kind:id], else its Grocy rooms) and grows one doorway
+    per step_days overdue (default 15). Only chores are gated; a chore whose start rooms are not on the map is not
+    gated (today's behaviour)."""
+    if item.get("kind") != "chore" or graph is None:
+        return True
+    adj, norm = graph
+    key = "%s:%s" % (item.get("kind"), item.get("id"))
+    starts = prox.get("start_rooms", {}).get(key) or \
+        [room_id(r, prox.get("room_ids") or {}) for r in item.get("rooms") or []]
+    starts = {norm(r) for r in starts if norm(r) in adj}
+    if not starts:
+        return True
+    due = item.get("due")
+    days = max(0.0, (now - due) / 86400) if due else 0.0
+    reach = int(days // float(prox.get("step_days") or 15))
+    seen, ring = set(starts), set(starts)
+    for _ in range(reach):
+        ring = {n for r in ring for n in adj.get(r, ()) if n not in seen}
+        if not ring:
+            break
+        seen |= ring
+    return norm(screen_room) in seen
+
+
 def keep_groups(items):
     """Preserve ranking between groups, but keep every labelled group's members contiguous."""
     members = {}
@@ -329,7 +376,17 @@ class HouseTasks:
         due = [i for i in shown if i["visible"] and (i["kind"] != "chore" or (i["due"] and i["due"] <= now + 86400))]
         cfg = self.g["HOUSE"].get("house_tasks") or {}
         floor_of = {room: floor for floor, rooms in (cfg.get("floors") or {}).items() for room in rooms}
-        by_display = {d: [dict(i, here=is_here(i, room, floor_of)) for i in rank(due, room, floor_of, now)[:int(cfg.get("per_display", 6))]]
+        prox = cfg.get("proximity") or {}
+        graph = None
+        if prox.get("passages") and prox.get("screens"):
+            try:
+                graph = room_graph(prox["passages"])
+            except (OSError, ValueError, KeyError) as ex:
+                print("house tasks: room graph unavailable, screens not gated:", ex, flush=True)
+        screens = prox.get("screens") or {}
+        by_display = {d: [dict(i, here=is_here(i, room, floor_of))
+                          for i in rank([x for x in due if d not in screens or in_reach(x, screens[d], graph, prox, now)],
+                                        room, floor_of, now)[:int(cfg.get("per_display", 6))]]
                       for d, room in (cfg.get("displays") or {}).items()}
         attrs = {"friendly_name": "House tasks", "icon": "mdi:clipboard-check-outline", "items": due[:40],
                  "all": len(shown), "to_review": getattr(self, "to_review", 0),

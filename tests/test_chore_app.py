@@ -4837,6 +4837,29 @@ class HouseTasks(unittest.TestCase):
         self.assertEqual([i["name"] for i in d["bedroom"]], ["Pay the plumber", "Fix bath fan", "Descale kettle"])
         self.assertTrue(d["kitchen"][1]["here"])
 
+    def test_a_proximity_screen_shows_an_overdue_chore_only_once_it_has_spread_there(self):
+        """Ben 12-05: the AC filters start in the halls and reach the office TV after 15 days overdue."""
+        graph = self.tmp / "passages.json"
+        graph.write_text(json.dumps({"floors": {"upstairs_hall": "u", "office": "u", "kitchen": "d"},
+                                     "passages": [{"a": "office", "b": "upstairs_hall"}]}))
+        self.g["HOUSE"]["house_tasks"] = {
+            "floors": {"Up": ["Upstairs Hall", "Office"], "Down": ["Kitchen"]},
+            "displays": {"office": "Office", "kitchen": "Kitchen"},
+            "proximity": {"passages": str(graph), "screens": {"office": "office"}, "step_days": 15}}
+        stamp = lambda days: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - days * 86400))
+        self.grocy["/objects/chores"] = [{"id": 23, "name": "AC filters", "userfields": {"ctx_rooms": "Upstairs Hall"}},
+                                         {"id": 58, "name": "Clean the fridge", "userfields": {"ctx_rooms": "Kitchen"}}]
+        self.grocy["/chores"] = [{"chore_id": 23, "next_estimated_execution_time": stamp(10)},
+                                 {"chore_id": 58, "next_estimated_execution_time": stamp(40)}]
+        self.H.HouseTasks(self.g).tick()
+        d = self.ha["sensor.house_tasks"]["attributes"]["displays"]
+        self.assertEqual([i["name"] for i in d["office"]], [])          # 10 days: the hall only; fridge never reaches
+        self.assertEqual(sorted(i["name"] for i in d["kitchen"]), ["AC filters", "Clean the fridge"])   # not gated
+        self.grocy["/chores"][0]["next_estimated_execution_time"] = stamp(16)
+        self.H.HouseTasks(self.g).tick()
+        d = self.ha["sensor.house_tasks"]["attributes"]["displays"]
+        self.assertEqual([i["name"] for i in d["office"]], ["AC filters"])
+
     def test_high_priority_comes_first_everywhere(self):
         self.g["HOUSE"]["house_tasks"] = {"floors": {"Down": ["Kitchen"], "Out": ["Yard"]}, "displays": {"kitchen": "Kitchen"}}
         self.grocy["/objects/tasks"] = [
