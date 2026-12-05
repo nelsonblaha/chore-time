@@ -33,6 +33,13 @@ class NoScanMailTest(unittest.TestCase):
         self.deliver("c", 3000.0)                                                  # new mail: unanswered again
         self.assertFalse(self.app.s.derive()["mail_scan"]["answered"])
 
+    def test_an_undone_delivery_is_not_the_one_answered(self):
+        kept = self.deliver("a", 1000.0)
+        wrong = self.deliver("b", 2000.0)
+        self.app.s.append({"type": "undo", "ref": wrong["id"], "by": "jordan"})
+        self.assertEqual(self.app.post("/api/no_scan_mail", {"by": "jordan"})[0], 200)
+        self.assertEqual(self.app.s.read_events()[-1]["ref"], kept["id"])
+
     def test_a_press_with_no_delivery_records_no_ref_and_strangers_are_refused(self):
         self.assertEqual(self.app.post("/api/no_scan_mail", {"by": "nobody"})[0], 400)
         self.assertEqual(self.app.post("/api/no_scan_mail", {})[0], 400)

@@ -7267,7 +7267,7 @@ class H(BaseHTTPRequestHandler):
                 by_ = "ha_panel"   # a shared HA screen (Ben asked for the Sun Room phone); ha_user says which one
             elif by_ not in insp:
                 return self.send(400, {"error": "grown-ups only"})
-            latest_ = mail_scan_state(read_events())["delivery"]
+            latest_ = derive()["mail_scan"]["delivery"]   # undo-filtered, the same answer the pages show
             row_ = {"type": "no_scan_mail", "chore": (HOUSE.get("mail_delivery") or {}).get("chore", "mail"),
                     "by": by_, "at": time.time(), "ref": latest_["ref"] if latest_ else None}
             if self.headers.get("X-HA-User"):
