@@ -3035,6 +3035,21 @@ def must_do_first_state(c, board, now=None, arrivals=None):
     return out
 
 
+def mail_scan_state(raw_evs):
+    """Ben 12-04: the porch camera's mail-carrier reopen says mail may need scanning; a grown-up's "No scannable
+    mail" press answers it. Read by the parent page and Inbox's Paper chip; it never touches the sorting chore."""
+    delivery = next((e for e in reversed(raw_evs) if e.get("type") == "reopen" and e.get("source") == "mail_delivery"),
+                    None)
+    answer = next((e for e in reversed(raw_evs) if e.get("type") == "no_scan_mail"), None)
+    out = {"delivery": None, "no_scan": None, "answered": False}
+    if delivery:
+        out["delivery"] = {"ref": delivery.get("id"), "delivery_ts": delivery.get("delivery_ts"), "ts": delivery.get("ts")}
+    if answer:
+        out["no_scan"] = {"by": answer.get("by"), "at": answer.get("at") or answer.get("ts"), "ref": answer.get("ref")}
+    out["answered"] = bool(delivery and answer and (answer.get("ts") or 0) >= (delivery.get("ts") or 0))
+    return out
+
+
 def bedtime_state(c, evs):
     """Bedtime: from c["bedtime"] (default 20:30) until configured BED_END_H, or when a parent presses it."""
     from datetime import datetime, timedelta
@@ -3643,7 +3658,7 @@ def derive():
             "pin_epoch": pin_epoch,
             "lead_adult": LEAD_ADULT if "LEAD_ADULT" in globals() else None, "kid_open": kid_open, "whatsnew": news[-1] if news else None, "whatsnew_all": news[-8:],
             "chore_mode": GUARD.get("mode") if "GUARD" in globals() else None, "toys": toys, "reward_ready": reward_ready,
-            "timers": timed_rewards(raw_evs), "screen_break": screen_break, "bedtime": bedtime_state(c, evs), "refundable": refundable,
+            "timers": timed_rewards(raw_evs), "screen_break": screen_break, "bedtime": bedtime_state(c, evs), "mail_scan": mail_scan_state(evs), "refundable": refundable,
             "wind_down": wind_down_state(c), "evening_routine_window": evening_routine_window(c),
             "config": live_cfg(c, cf_board(c, evs, reports, board), assisted), "balance": bal, "earned": earned, "goals": goals, "goal_since": goal_since, "favorite": favorite, "active": active, "paused": paused,
             "paused_all": paused_all, "projects": [stepped_jobs.public_project(p) for p in projects_],
@@ -7239,6 +7254,20 @@ class H(BaseHTTPRequestHandler):
             GUARD["house_tasks"] = (GUARD.get("house_tasks") or []) + [item]
             ilog({"src": "house", "action": "added", "id": tid, "name": name, "by": b["by"]})
             return self.send(200, {"ok": True, "id": tid})
+        elif p == "/api/no_scan_mail":   # "No scannable mail came in" (Ben 12-04): answers the latest delivery only
+            by_ = b.get("by")
+            if by_ not in insp and self.client_address[0] in ("127.0.0.1", "::1") and self.headers.get("X-HA-User"):
+                mapped_ = (HA.get("user_adults") or {}).get(str(self.headers.get("X-HA-User")))
+                mapped_ = [mapped_] if isinstance(mapped_, str) else (mapped_ or [])
+                by_ = next((x for x in mapped_ if x in insp), by_)
+            if by_ not in insp:
+                return self.send(400, {"error": "grown-ups only"})
+            latest_ = mail_scan_state(read_events())["delivery"]
+            row_ = {"type": "no_scan_mail", "chore": (HOUSE.get("mail_delivery") or {}).get("chore", "mail"),
+                    "by": by_, "at": time.time(), "ref": latest_["ref"] if latest_ else None}
+            if self.headers.get("X-HA-User"):
+                row_["ha_user"] = str(self.headers.get("X-HA-User"))[:64]
+            ev = append(row_)
         elif p == "/api/bedtime":
             if b.get("by") not in insp:
                 return self.send(400, {"error": "grown-ups only"})

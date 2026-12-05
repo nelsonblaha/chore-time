@@ -1,0 +1,51 @@
+"""Ben 12-04: a "No scannable mail" press answers the porch camera's latest mail delivery, for Inbox's Paper chip."""
+import unittest
+
+from test_chore_app import App
+
+
+class NoScanMailTest(unittest.TestCase):
+    def setUp(self):
+        self.app = App()
+        self.addCleanup(self.app.close)
+
+    def deliver(self, event_id, at):
+        return self.app.s.append({"type": "reopen", "chore": "mail", "by": "mail detector", "note": "Mail.",
+                                  "source": "mail_delivery", "source_event": event_id, "delivery_ts": at})
+
+    def test_a_press_answers_the_latest_delivery_without_touching_the_chore(self):
+        self.assertEqual(self.app.s.derive()["mail_scan"], {"delivery": None, "no_scan": None, "answered": False})
+        self.deliver("a", 1000.0)
+        latest = self.deliver("b", 2000.0)
+        before = self.app.s.derive()
+        self.assertEqual((before["mail_scan"]["delivery"]["ref"], before["mail_scan"]["answered"]),
+                         (latest["id"], False))
+        code, _ = self.app.post("/api/no_scan_mail", {"by": "jordan"})
+        self.assertEqual(code, 200)
+        row = self.app.s.read_events()[-1]
+        self.assertEqual({k: row[k] for k in ("type", "chore", "by", "ref")},
+                         {"type": "no_scan_mail", "chore": "mail", "by": "jordan", "ref": latest["id"]})
+        self.assertIsInstance(row["at"], float)
+        after = self.app.s.derive()
+        self.assertTrue(after["mail_scan"]["answered"])
+        self.assertEqual(after["mail_scan"]["no_scan"]["by"], "jordan")
+        self.assertEqual(after["board"].get("mail"), before["board"].get("mail"))   # sorting is a separate thing
+        self.deliver("c", 3000.0)                                                  # new mail: unanswered again
+        self.assertFalse(self.app.s.derive()["mail_scan"]["answered"])
+
+    def test_a_press_with_no_delivery_records_no_ref_and_strangers_are_refused(self):
+        self.assertEqual(self.app.post("/api/no_scan_mail", {"by": "nobody"})[0], 400)
+        self.assertEqual(self.app.post("/api/no_scan_mail", {})[0], 400)
+        self.assertEqual(self.app.post("/api/no_scan_mail", {"by": "jordan"})[0], 200)
+        self.assertIsNone(self.app.s.read_events()[-1]["ref"])
+
+    def test_the_ha_relay_user_stands_for_its_grown_up(self):
+        self.app.s.HA["user_adults"] = {"ha-user-1": "jordan"}
+        code, _ = self.app.post("/api/no_scan_mail", {}, headers={"X-HA-User": "ha-user-1"})
+        self.assertEqual(code, 200)
+        row = self.app.s.read_events()[-1]
+        self.assertEqual((row["by"], row["ha_user"]), ("jordan", "ha-user-1"))
+
+
+if __name__ == "__main__":
+    unittest.main()
