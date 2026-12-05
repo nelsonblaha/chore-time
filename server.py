@@ -2466,6 +2466,8 @@ RECEIPT_SHOW_S = 2 * 3600
 
 
 LINK_GAP_S = 600   # one text per grown-up per 10 minutes: a kid can't spam Mae's phone
+LINK_LOCK = threading.Lock()   # the slot is reserved before the (up to 10 s) send: two screens can't both send
+# The slot lives in GUARD, in memory: a restart clears it, so at worst one extra text after a restart.
 
 
 def link_adults(c):
@@ -7308,9 +7310,6 @@ class H(BaseHTTPRequestHandler):
             aid_ = str(b.get("adult") or "")
             if aid_ not in {x["id"] for x in link_adults(c)}:
                 return self.send(400, {"error": "unknown grown-up"})
-            last_ = (GUARD.setdefault("adult_link_at", {})).get(aid_, 0)
-            if time.time() - last_ < LINK_GAP_S:
-                return self.send(200, {"ok": True, "sent": False, "recent": True})
             lt_ = HOUSE["adults"][aid_]["link_text"]
             try:
                 link_ = house_path(lt_["link_file"]).read_text().strip()
@@ -7319,13 +7318,21 @@ class H(BaseHTTPRequestHandler):
                 return self.send(503, {"error": "not set up yet"})
             if not link_.startswith("https://") or not phone_:
                 return self.send(503, {"error": "not set up yet"})
+            with LINK_LOCK:   # check and reserve together; a failed send gives the slot back
+                slots_ = GUARD.setdefault("adult_link_at", {})
+                last_ = slots_.get(aid_, 0)
+                if time.time() - last_ < LINK_GAP_S:
+                    return self.send(200, {"ok": True, "sent": False, "recent": True})
+                slots_[aid_] = time.time()
             name_ = next((x["name"] for x in link_adults(c) if x["id"] == aid_), aid_)
             ok_ = ha_call(str(lt_.get("service") or "notify.twilio_sms"),
                           {"message": "%s, here's your link to the kids' chore pages: %s" % (name_, link_), "target": [phone_]},
                           ha_token())
             if not ok_:
+                with LINK_LOCK:
+                    if GUARD["adult_link_at"].get(aid_) and GUARD["adult_link_at"][aid_] > last_:
+                        GUARD["adult_link_at"][aid_] = last_
                 return self.send(502, {"error": "could not send the text"})
-            GUARD["adult_link_at"][aid_] = time.time()
             ilog({"src": "api", "path": p, "adult": aid_, "sent": True})   # never the link or the number
             return self.send(200, {"ok": True, "sent": True})
         elif p == "/api/no_scan_mail":   # "No scannable mail came in" (Ben 12-04): answers the latest delivery only

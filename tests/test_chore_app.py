@@ -5062,6 +5062,34 @@ class AdultLinkText(Case):
         self.assertNotIn("SECRETTOKEN", (self.app.dir / "interactions.jsonl").read_text()
                          if (self.app.dir / "interactions.jsonl").exists() else "")
 
+    def test_a_second_tap_during_a_slow_send_does_not_send_again(self):
+        # ha-5 21773: two screens, or a quick repeat, while the first text is still going out
+        started, release = threading.Event(), threading.Event()
+
+        def slow(svc, data, tok):
+            self.sent.append((svc, data))
+            started.set()
+            release.wait(5)
+            return True
+        self.s.ha_call = slow
+        first = []
+        t = threading.Thread(target=lambda: first.append(self.app.post("/api/adult_link", {"adult": "jordan"})))
+        t.start()
+        self.assertTrue(started.wait(5))
+        code, r = self.app.post("/api/adult_link", {"adult": "jordan"})
+        release.set()
+        t.join(5)
+        self.assertEqual((code, r.get("sent"), r.get("recent")), (200, False, True))
+        self.assertEqual(first[0][1]["sent"], True)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_failed_send_gives_the_slot_back(self):
+        self.s.ha_call = lambda svc, data, tok: self.sent.append(svc) and False
+        self.assertEqual(self.app.post("/api/adult_link", {"adult": "jordan"})[0], 502)
+        self.s.ha_call = lambda svc, data, tok: self.sent.append(svc) or True
+        self.assertEqual(self.app.post("/api/adult_link", {"adult": "jordan"})[1]["sent"], True)
+        self.assertEqual(len(self.sent), 2)
+
     def test_unknown_grown_up_and_missing_setup_send_nothing(self):
         self.assertEqual(self.app.post("/api/adult_link", {"adult": "luna"})[0], 400)
         self.link.unlink()
