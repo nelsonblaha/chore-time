@@ -604,6 +604,11 @@ class Locator:
     def position(self, vac, max_age=POSITION_MIN_S):
         return robot_position(self.g, self.tok, vac, max_age=max_age)
 
+    def fix_time(self, vac, xy, now):
+        """When `xy` was really taken: a shared fix can be up to its caller's max_age old (ha-5 21844)."""
+        got, at = position_at(vac)
+        return at if got == xy and at else now
+
     def cell(self, x, y):
         return f"{x // CELL},{y // CELL}"
 
@@ -693,11 +698,13 @@ class Locator:
             out["why"] = "robot %s" % st
             return out
         if now - self.last.get(vac, 0) >= LOCATE_S:
-            self.last[vac] = now
             xy = self.position(vac)
             if xy:
+                self.last[vac] = now
                 found, votes = self.classify(vac, *xy)
-                self.fix[vac] = {"xy": xy, "room": found, "votes": votes, "at": now}
+                # "at" is when the robot was there, so `since` and POS_TTL judge a shared fix by its own age;
+                # "got" marks the tick that read it, for gather()
+                self.fix[vac] = {"xy": xy, "room": found, "votes": votes, "at": self.fix_time(vac, xy, now), "got": now}
         f = self.fix.get(vac)
         if not f or f["at"] < since:
             out["why"] = "no position yet"
@@ -1182,25 +1189,27 @@ class Locator:
         if st == "cleaning" and room_now not in (None, "", "unknown", "unavailable"):
             self.add(vac, "map", "map", room_now, now)
         f = self.fix.get(vac)
-        if st != "cleaning" and f and f["at"] == now:          # off-cleaning: locate() just asked the robot
-            self.xy[vac] = (f["xy"], now)
+        fresh = False                                         # a position read this tick, stamped with its own time
+        if st != "cleaning" and f and f.get("got") == now:   # off-cleaning: locate() just read one
+            self.xy[vac], fresh = (f["xy"], f["at"]), True
             if f["room"]:
-                self.add(vac, "position", "position", f["room"], now)
+                self.add(vac, "position", "position", f["room"], f["at"])
         elif st == "cleaning" and now - self.plast.get(vac, 0) >= LOCATE_S:
             xy = self.position(vac, max_age=LOCATE_S)       # learn's fix this tick serves here too
             if xy:                                          # none yet: asked again next tick, not 15 s later
+                at = self.fix_time(vac, xy, now)
                 self.plast[vac] = now
-                self.xy[vac] = (xy, now)
+                self.xy[vac], fresh = (xy, at), True
                 found, votes = self.classify(vac, *xy)
                 if found:
-                    self.add(vac, "position", "position", found, now)
+                    self.add(vac, "position", "position", found, at)
         # A robot that is not moving trips nothing: motion, a camera's motion event, a radar's moving target or a
         # rise in sound while it sits stopped is a person (or nothing), never the robot.
         moving = st in MOVING_STATES
         fix = self.xy.get(vac)
         trail = [p_ for p_ in self.trail.get(vac) or [] if now - p_[0] <= 2 * WINDOW_S]
-        if fix and fix[1] == now:
-            trail.append((now, fix[0], moving))
+        if fix and fresh and not (trail and trail[-1][0] >= fix[1]):
+            trail.append((fix[1], fix[0], moving))
         self.trail[vac] = trail
         for ent, room in (rc.get("motion") or {}).items():
             if ent in (rc.get("radars") or {}):
