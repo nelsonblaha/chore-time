@@ -60,6 +60,7 @@ senses the robot can be judged against how loud and how wet it was at that momen
 """
 import hashlib
 import json
+import threading
 import math
 import time
 import urllib.parse
@@ -484,8 +485,37 @@ def picture(cells, letters=None):
     return "\n".join(["     x from cell %d (one cell = %d map units)" % (min(xs), CELL)] + lines), letters
 
 
+POSITION_MIN_S = 30          # 12-05 (ha-2 21692): at most one position call per robot per 30 s, from every caller
+POSITION_BACKOFF_S = (60, 120, 300, 900)   # after consecutive failures: the robot is busy, lost, or offline
+_POS_LOCK = threading.Lock()
+_POS = {}                    # vacuum -> {"at": last call, "fails": consecutive failures}
+
+
+def position_gate(vac, now=None):
+    """Whether a position call to `vac` may go out now; reserves the slot if so. Each map-building call loads the
+    robot's command channel: on 12-05 a robot stopped off its dock was asked every 15 s for 3.5 h, the calls began
+    failing ('Something went wrong creating the map') and both robots' coordinator then timed out."""
+    now = time.time() if now is None else now
+    with _POS_LOCK:
+        s = _POS.setdefault(vac, {"at": 0.0, "fails": 0})
+        wait = POSITION_BACKOFF_S[min(s["fails"], len(POSITION_BACKOFF_S)) - 1] if s["fails"] else POSITION_MIN_S
+        if now - s["at"] < wait:
+            return False
+        s["at"] = now
+        return True
+
+
+def position_result(vac, ok):
+    with _POS_LOCK:
+        s = _POS.setdefault(vac, {"at": 0.0, "fails": 0})
+        s["fails"] = 0 if ok else s["fails"] + 1
+
+
 def robot_position(g, token, vac, timeout=25):
-    """Live x/y from the robot, or None. (HA REST: call the service and return its response.)"""
+    """Live x/y from the robot, or None: also None without asking when position_gate says it is too soon.
+    (HA REST: call the service and return its response.)"""
+    if not position_gate(vac):
+        return None
     req = urllib.request.Request(
         f"{g['HA_URL']}/api/services/roborock/get_vacuum_current_position?return_response",
         data=json.dumps({"entity_id": vac}).encode(), method="POST",
@@ -493,8 +523,10 @@ def robot_position(g, token, vac, timeout=25):
     try:
         r = json.loads(urllib.request.urlopen(req, timeout=timeout).read())
         p = (r.get("service_response") or {}).get(vac) or {}
+        position_result(vac, "x" in p)
         return (int(p["x"]), int(p["y"])) if "x" in p else None
     except Exception:  # noqa: BLE001  (the robot answers "map failure" while it re-orients)
+        position_result(vac, False)
         return None
 
 
