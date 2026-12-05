@@ -2465,6 +2465,21 @@ RECEIPT_REWARDS = ("show", "movie", "games")   # the TV-unlocking rewards a rece
 RECEIPT_SHOW_S = 2 * 3600
 
 
+LINK_GAP_S = 600   # one text per grown-up per 10 minutes: a kid can't spam Mae's phone
+
+
+def link_adults(c):
+    """Ben 12-05: grown-ups who get a 'text me my link' tile beside the lead grown-up's on the kids' screens. Each
+    house.json adults.<id>.link_text = {link_file, phone_file}: both private files on paul, never in state or logs."""
+    names = {i["id"]: i for i in c.get("inspectors") or []}
+    out = []
+    for aid, a in (HOUSE.get("adults") or {}).items():
+        lt = a.get("link_text") or {}
+        if lt.get("link_file") and lt.get("phone_file") and aid in names:
+            out.append({"id": aid, "name": names[aid].get("name") or aid, "icon": names[aid].get("icon") or "1f9d1"})
+    return out
+
+
 def receipt_house(c, kid):
     """Ben 12-05: at a house whose TVs this app cannot unlock (households[].receipts, e.g. Mae's), a TV reward is
     still bought, and the kid gets a receipt to show the grown-up there instead of a refusal. -> that household id."""
@@ -3683,7 +3698,7 @@ def derive():
             "pin_epoch": pin_epoch,
             "lead_adult": LEAD_ADULT if "LEAD_ADULT" in globals() else None, "kid_open": kid_open, "whatsnew": news[-1] if news else None, "whatsnew_all": news[-8:],
             "chore_mode": GUARD.get("mode") if "GUARD" in globals() else None, "toys": toys, "reward_ready": reward_ready,
-            "timers": timed_rewards(raw_evs), "screen_break": screen_break, "bedtime": bedtime_state(c, evs), "mail_scan": mail_scan_state(evs), "receipts": receipts_state(evs), "refundable": refundable,
+            "timers": timed_rewards(raw_evs), "screen_break": screen_break, "bedtime": bedtime_state(c, evs), "mail_scan": mail_scan_state(evs), "receipts": receipts_state(evs), "link_adults": link_adults(c), "refundable": refundable,
             "wind_down": wind_down_state(c), "evening_routine_window": evening_routine_window(c),
             "config": live_cfg(c, cf_board(c, evs, reports, board), assisted), "balance": bal, "earned": earned, "goals": goals, "goal_since": goal_since, "favorite": favorite, "active": active, "paused": paused,
             "paused_all": paused_all, "projects": [stepped_jobs.public_project(p) for p in projects_],
@@ -3779,7 +3794,7 @@ def room_log(state):
     return res
 
 
-DEMO_DROP = ("households", "receipts", "kid_where", "present_kids", "envelope", "kid_notes", "requests", "calendar", "packing_game", "packing_up_next", "departure_display", "departure_house_tasks", "music_block", "spotify_exempt_rooms", "reward_block", "room_choices", "hub_placement_review",
+DEMO_DROP = ("households", "receipts", "link_adults", "kid_where", "present_kids", "envelope", "kid_notes", "requests", "calendar", "packing_game", "packing_up_next", "departure_display", "departure_house_tasks", "music_block", "spotify_exempt_rooms", "reward_block", "room_choices", "hub_placement_review",
              "projects", "project_contexts", "paused_all",
              "adult_first", "assist_requests", "adult_busy", "adult_busy_until", "shower", "last_result", "inspect_photos", "inspect_media")
 DEMO_FREE_TEXT = ("note", "note_by", "rest_note", "feedback", "leftover_note", "ask", "reason", "label", "present",
@@ -3985,6 +4000,7 @@ def push_state_sensor(state=None, last_result=None):
              "spotify_volume_cap": state.get("spotify_volume_cap", 100),
              "spotify_exempt_rooms": state.get("spotify_exempt_rooms", []),
              "mail_scan": state.get("mail_scan"), "receipts": state.get("receipts") or {},
+             "link_adults": state.get("link_adults") or [],
              "calendar": state.get("calendar"), "packing_game": state.get("packing_game"),
              "packing_up_next": state.get("packing_up_next"), "departure_display": state.get("departure_display"),
              "departure_house_tasks": state.get("departure_house_tasks"),
@@ -7288,6 +7304,30 @@ class H(BaseHTTPRequestHandler):
             GUARD["house_tasks"] = (GUARD.get("house_tasks") or []) + [item]
             ilog({"src": "house", "action": "added", "id": tid, "name": name, "by": b["by"]})
             return self.send(200, {"ok": True, "id": tid})
+        elif p == "/api/adult_link":   # Ben 12-05: Mae taps her tile on a kids' screen and her blaha.io link is texted to her
+            aid_ = str(b.get("adult") or "")
+            if aid_ not in {x["id"] for x in link_adults(c)}:
+                return self.send(400, {"error": "unknown grown-up"})
+            last_ = (GUARD.setdefault("adult_link_at", {})).get(aid_, 0)
+            if time.time() - last_ < LINK_GAP_S:
+                return self.send(200, {"ok": True, "sent": False, "recent": True})
+            lt_ = HOUSE["adults"][aid_]["link_text"]
+            try:
+                link_ = house_path(lt_["link_file"]).read_text().strip()
+                phone_ = house_path(lt_["phone_file"]).read_text().strip()
+            except OSError:
+                return self.send(503, {"error": "not set up yet"})
+            if not link_.startswith("https://") or not phone_:
+                return self.send(503, {"error": "not set up yet"})
+            name_ = next((x["name"] for x in link_adults(c) if x["id"] == aid_), aid_)
+            ok_ = ha_call(str(lt_.get("service") or "notify.twilio_sms"),
+                          {"message": "%s, here's your link to the kids' chore pages: %s" % (name_, link_), "target": [phone_]},
+                          ha_token())
+            if not ok_:
+                return self.send(502, {"error": "could not send the text"})
+            GUARD["adult_link_at"][aid_] = time.time()
+            ilog({"src": "api", "path": p, "adult": aid_, "sent": True})   # never the link or the number
+            return self.send(200, {"ok": True, "sent": True})
         elif p == "/api/no_scan_mail":   # "No scannable mail came in" (Ben 12-04): answers the latest delivery only
             by_ = b.get("by")
             if by_ not in insp and self.client_address[0] in ("127.0.0.1", "::1") and self.headers.get("X-HA-User"):

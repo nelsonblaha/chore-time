@@ -5030,6 +5030,46 @@ class HouseReceipts(Case):
         self.assertIn('"receipts": state.get("receipts") or {}', src)   # Luna's page in HA reads sensor.chore_state
 
 
+class AdultLinkText(Case):
+    """Ben 12-05: Mae's tile on the kids' screens texts her the blaha.io sign-in link; never shows or logs it."""
+
+    def setUp(self):
+        super().setUp()
+        self.link = self.app.dir / "mae-link"
+        self.phone = self.app.dir / "mae-phone"
+        self.link.write_text("https://blaha.io/sign-in#SECRETTOKEN\n")
+        self.phone.write_text("+15555550100\n")
+        self.s.HOUSE.setdefault("adults", {})["jordan"] = {"link_text": {"link_file": str(self.link), "phone_file": str(self.phone)}}
+        self.addCleanup(self.s.HOUSE["adults"].pop, "jordan", None)
+        self.sent = []
+        self._real = self.s.ha_call
+        self.s.ha_call = lambda svc, data, tok: self.sent.append((svc, data)) or True
+        self.addCleanup(setattr, self.s, "ha_call", self._real)
+        self.s.GUARD.pop("adult_link_at", None)
+
+    def test_the_tile_texts_the_link_once_per_ten_minutes(self):
+        st = self.app.state()
+        self.assertIn("jordan", [a["id"] for a in st["link_adults"]])
+        self.assertNotIn("SECRETTOKEN", json.dumps(st))
+        code, r = self.app.post("/api/adult_link", {"adult": "jordan"})
+        self.assertEqual((code, r["sent"]), (200, True))
+        svc, data = self.sent[0]
+        self.assertEqual((svc, data["target"]), ("notify.twilio_sms", ["+15555550100"]))
+        self.assertIn("https://blaha.io/sign-in#SECRETTOKEN", data["message"])
+        code, r = self.app.post("/api/adult_link", {"adult": "jordan"})
+        self.assertEqual((code, r.get("sent"), r.get("recent")), (200, False, True))
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn("SECRETTOKEN", (self.app.dir / "interactions.jsonl").read_text()
+                         if (self.app.dir / "interactions.jsonl").exists() else "")
+
+    def test_unknown_grown_up_and_missing_setup_send_nothing(self):
+        self.assertEqual(self.app.post("/api/adult_link", {"adult": "luna"})[0], 400)
+        self.link.unlink()
+        self.assertEqual(self.app.post("/api/adult_link", {"adult": "jordan"})[0], 503)
+        self.assertEqual(self.sent, [])
+        self.assertIn("link_adults", self.s.DEMO_DROP)
+
+
 class TwoHouseholds(Case):
     """A child who lives in two homes: her board follows where she is; one star balance across both."""
     config = two_houses()

@@ -559,9 +559,12 @@ function render(){
   var LA=lead();
   h+='<div class="kidcard adult" style="--c:#455a64" id="bencard"><div class="face">'+E(LA.icon||"1f9d1")+'</div><div class="nm">'+LA.name+'</div><div class="pts" style="font-size:22px">'+E("231a")+' grown-up</div>'+
      (al.length?'<div class="act">'+al.map(function(x){return '<div class="al">'+x+'</div>'}).join("")+'</div>':'')+'</div>';
+  (S.link_adults||[]).forEach(function(a){   // Ben 12-05: other grown-ups (Mae) get their sign-in link by text
+    h+='<div class="kidcard adult" style="--c:#5d4b6b" data-linkadult="'+safeText(a.id)+'"><div class="face">'+E(a.icon||"1f9d1")+'</div><div class="nm">'+safeText(a.name)+'</div><div class="pts" style="font-size:22px">'+E("1f4f1")+' text me my link</div></div>'});
   $("kids").innerHTML=h;
   document.querySelectorAll(".kidcard[data-k]").forEach(function(n){n.onclick=function(){openKid(n.dataset.k)}});
   $("bencard").onclick=adultRequest;
+  document.querySelectorAll(".kidcard[data-linkadult]").forEach(function(n){n.onclick=function(){adultLink(n.dataset.linkadult)}});
   if(kid)renderKid();if($("detail").classList.contains("on"))renderDetail(DETAIL);
 }
 
@@ -1395,6 +1398,9 @@ function tvShort(id){var t=((S&&S.tv&&S.tv.tvs)||{})[id];return t?(t.short||t.na
 function lead(){var I=(S&&S.config.inspectors)||[];return I.find(function(i){return i.id===S.lead_adult})||I[0]||{name:"Grown-up",icon:"1f9d1"}}
 function adultPage(by){   // the grown-ups' page: the Hub's own, or (inside Home Assistant) the HA copy, which comes back to this tab
   return (HA_MODE?"/local/chore-inspect.html?back=kids&":"/inspect?")+"hub=1&by="+by+"&v="+Date.now()}
+function adultLink(id){var a=(S.link_adults||[]).find(function(x){return x.id===id})||{name:"Grown-up"};L("adult_link",{to:id});
+  modal('<div class="big">'+E("1f4f1")+'</div><div class="q" id="alst">Texting '+safeText(a.name)+' a link…</div>');
+  api("/api/adult_link",{adult:id}).then(function(r){$("alst").textContent=r.ok?(r.recent?"Already sent a few minutes ago. Check your phone, "+a.name+".":"Sent! Check your phone, "+a.name+"."):(r.error==="not set up yet"?"That isn't set up yet.":"Couldn't send it. Try again.");addOk()}).catch(function(){$("alst").textContent="Couldn't send it. Try again.";addOk()})}
 function adultRequest(){L("adult_request");
   modal('<div class="big">'+E("231a")+'</div><div class="q">'+lead().name+', check your watch!</div><div class="q" style="font-size:24px;opacity:.7" id="adst">Waiting for "It\'s me"…</div>');
   api("/api/adult_request",{}).then(function(r){if(!r.ok){$("adst").textContent="Could not reach the watch";return}var n=0;
