@@ -25,7 +25,7 @@ class StrandedRun(unittest.TestCase):
         calls = self.tick(120)
         self.assertEqual(self.p.D["phase"], "idle")
         self.assertIn("off its dock", self.p.D["runs"][-1]["why"])
-        self.assertFalse([c for c in calls if c.startswith("vacuum.")])   # nothing is sent to the robot
+        self.assertFalse([c for c in calls if c.startswith("vacuum.")])   # an unreachable robot is sent nothing
         self.assertIn("Kitchen", self.p.D.get("incomplete") or [])
 
     def test_cleaning_again_resets_the_clock(self):

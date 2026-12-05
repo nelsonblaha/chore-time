@@ -252,7 +252,7 @@ class RoomEyeLive(Case):
         self.assertEqual([t["room"] for t in g["LOCATOR_TEACH"]], ["Kitchen"])
         self.s.HOUSE["robot_locator"] = {"robots": {"vacuum.robo": {"room_sensor": "sensor.robo_room"}}}
         loc = locator.Locator(g)
-        loc.position = lambda vac: (1000, 2000)
+        loc.position = lambda vac, max_age=None: (1000, 2000)
         g["LOCATOR_TEACH"][0]["at"] = time.time()
         self.assertTrue(loc.teach(time.time()))
         self.assertEqual(loc.classify("vacuum.robo", 1000, 2000)[0], "Kitchen")

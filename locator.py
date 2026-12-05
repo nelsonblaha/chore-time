@@ -60,6 +60,7 @@ senses the robot can be judged against how loud and how wet it was at that momen
 """
 import hashlib
 import json
+import socket
 import threading
 import math
 import time
@@ -486,9 +487,14 @@ def picture(cells, letters=None):
 
 
 POSITION_MIN_S = 30          # 12-05 (ha-2 21692): at most one position call per robot per 30 s, from every caller
-POSITION_BACKOFF_S = (60, 120, 300, 900)   # after consecutive failures: the robot is busy, lost, or offline
+POSITION_BACKOFF_S = (60, 120, 300)   # after 2, 3, 4+ consecutive failures: the robot is busy, lost or offline
+SHORT_TIMEOUT_S = 10         # a caller's own short wait running out is its impatience, not the robot failing
 _POS_LOCK = threading.Lock()
-_POS = {}                    # vacuum -> {"at": last call, "fails": consecutive failures}
+_POS = {}    # vacuum -> {"at": last call, "fails": consecutive failures, "xy": last good x/y, "xy_at": when}
+
+
+def _slot(vac):
+    return _POS.setdefault(vac, {"at": 0.0, "fails": 0, "xy": None, "xy_at": 0.0})
 
 
 def position_gate(vac, now=None):
@@ -497,25 +503,42 @@ def position_gate(vac, now=None):
     failing ('Something went wrong creating the map') and both robots' coordinator then timed out."""
     now = time.time() if now is None else now
     with _POS_LOCK:
-        s = _POS.setdefault(vac, {"at": 0.0, "fails": 0})
-        wait = POSITION_BACKOFF_S[min(s["fails"], len(POSITION_BACKOFF_S)) - 1] if s["fails"] else POSITION_MIN_S
+        s = _slot(vac)
+        n = s["fails"]
+        wait = POSITION_BACKOFF_S[min(n - 1, len(POSITION_BACKOFF_S)) - 1] if n >= 2 else POSITION_MIN_S
         if now - s["at"] < wait:
             return False
         s["at"] = now
         return True
 
 
-def position_result(vac, ok):
+def position_result(vac, xy, now=None, counts=True):
+    """Record a call's outcome. A success keeps x/y as the shared last fix; a failure that `counts` backs off."""
+    now = time.time() if now is None else now
     with _POS_LOCK:
-        s = _POS.setdefault(vac, {"at": 0.0, "fails": 0})
-        s["fails"] = 0 if ok else s["fails"] + 1
+        s = _slot(vac)
+        if xy:
+            s.update(fails=0, xy=xy, xy_at=now)
+        elif counts:
+            s["fails"] += 1
 
 
-def robot_position(g, token, vac, timeout=25):
-    """Live x/y from the robot, or None: also None without asking when position_gate says it is too soon.
+def position_at(vac):
+    """The last good fix for `vac` from any caller: ((x, y), when), or (None, 0)."""
+    with _POS_LOCK:
+        s = _POS.get(vac) or {}
+        return s.get("xy"), s.get("xy_at", 0.0)
+
+
+def robot_position(g, token, vac, timeout=25, max_age=POSITION_MIN_S):
+    """x/y of the robot no older than max_age seconds, or None. Asks the robot only when position_gate allows,
+    otherwise answers from the last fix any caller got (max_age=0: a fresh answer or none).
     (HA REST: call the service and return its response.)"""
+    def cached():
+        xy, at = position_at(vac)
+        return xy if xy and time.time() - at <= max_age else None
     if not position_gate(vac):
-        return None
+        return cached()
     req = urllib.request.Request(
         f"{g['HA_URL']}/api/services/roborock/get_vacuum_current_position?return_response",
         data=json.dumps({"entity_id": vac}).encode(), method="POST",
@@ -523,11 +546,13 @@ def robot_position(g, token, vac, timeout=25):
     try:
         r = json.loads(urllib.request.urlopen(req, timeout=timeout).read())
         p = (r.get("service_response") or {}).get(vac) or {}
-        position_result(vac, "x" in p)
-        return (int(p["x"]), int(p["y"])) if "x" in p else None
-    except Exception:  # noqa: BLE001  (the robot answers "map failure" while it re-orients)
-        position_result(vac, False)
-        return None
+        xy = (int(p["x"]), int(p["y"])) if "x" in p else None
+        position_result(vac, xy)
+        return xy or cached()
+    except Exception as ex:  # noqa: BLE001  (the robot answers "map failure" while it re-orients)
+        short = timeout < SHORT_TIMEOUT_S and isinstance(getattr(ex, "reason", ex), (TimeoutError, socket.timeout))
+        position_result(vac, None, counts=not short)
+        return cached()
 
 
 class Locator:
@@ -576,8 +601,8 @@ class Locator:
         self.corrections_path = g["DATA"] / "robot-location-corrections.jsonl"
         self.believed = {}      # vacuum -> what was last published (room, source, confidence, at)
 
-    def position(self, vac):
-        return robot_position(self.g, self.tok, vac)
+    def position(self, vac, max_age=POSITION_MIN_S):
+        return robot_position(self.g, self.tok, vac, max_age=max_age)
 
     def cell(self, x, y):
         return f"{x // CELL},{y // CELL}"
@@ -733,13 +758,15 @@ class Locator:
         q = self.g.get("LOCATOR_TEACH") or []
         changed = False
         while q:
-            t = q.pop(0)
+            t = q[0]
             vac = t["vacuum"]
             if vac not in self.cfg or now - t.get("at", now) > 20:
+                q.pop(0)
                 continue
-            xy = self.position(vac)
+            xy = self.position(vac, max_age=5)      # a sighting pairs only with a position from the same moments
             if not xy:
-                continue
+                break                               # stays queued: the next tick asks again until it expires
+            q.pop(0)
             for _ in range(int(t.get("weight", 3))):
                 self.learn(vac, *xy, t["room"], proof=True)
             self.fix[vac] = {"xy": xy, "room": t["room"], "votes": {t["room"]: t.get("how", "camera")}, "at": now}
@@ -1160,9 +1187,9 @@ class Locator:
             if f["room"]:
                 self.add(vac, "position", "position", f["room"], now)
         elif st == "cleaning" and now - self.plast.get(vac, 0) >= LOCATE_S:
-            self.plast[vac] = now
-            xy = self.position(vac)
-            if xy:
+            xy = self.position(vac, max_age=LOCATE_S)       # learn's fix this tick serves here too
+            if xy:                                          # none yet: asked again next tick, not 15 s later
+                self.plast[vac] = now
                 self.xy[vac] = (xy, now)
                 found, votes = self.classify(vac, *xy)
                 if found:
@@ -1445,7 +1472,7 @@ class Locator:
                 rising = st == "on" and self.mprev.get(ent) == "off"
                 self.mprev[ent] = st
                 if rising and running:
-                    xy = self.position(vac)
+                    xy = self.position(vac, max_age=LOCATE_S)
                     if xy:
                         self.mwait.append({"vacuum": vac, "room": room, "xy": xy, "at": now, "when": when})
         keep = []
@@ -1474,10 +1501,12 @@ class Locator:
             if st in DOCK_STATES and rc.get("dock") and (not known or now - known[2] >= DOCK_REREAD_S) \
                     and (vac not in self.dock_read or now - self.dock_read[vac] >= 3600):
                 self.dock_read[vac] = now          # on its dock the robot's own position is the dock's place on its map
-                at_dock = self.position(vac)
+                at_dock = self.position(vac, max_age=0)    # never a fix from before it docked
                 if at_dock:
                     self.M.setdefault("_dock", {})[vac] = [at_dock[0], at_dock[1], int(now)]
                     changed = True
+                else:
+                    self.dock_read.pop(vac, None)       # gated or failed: ask again on a later tick
             room_now = self.g["ha_get"](rc["room_sensor"], self.tok).get("state")
             if (self.room_since.get(vac) or (None, 0))[0] != room_now:
                 self.room_since[vac] = (room_now, now)
@@ -1488,9 +1517,9 @@ class Locator:
                 and not self.doubted(vac)
             if st == "cleaning" and room_now not in (None, "", "unknown", "unavailable") \
                     and settled and now - self.last.get(vac, 0) >= LEARN_S:
-                self.last[vac] = now
-                xy = self.position(vac)
+                xy = self.position(vac, max_age=5)          # the room report and the spot must be the same moment
                 if xy:
+                    self.last[vac] = now
                     self.learn(vac, *xy, room_now)
                     changed = True
             loc = self.locate(vac, rc, st, since, room_now, now)

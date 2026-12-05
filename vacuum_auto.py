@@ -3463,7 +3463,8 @@ class Pilot:
                         self.log("not_home", minutes=int(late // 60), robot=vs, believed=believed)
         # 12-05: the robot stopped off its dock at 09:17 and went offline at 12:50; the run waited for a dock that
         # never came and refused Ben's summon for 3.5 hours. A run, a trip home or a cancel whose robot is stopped,
-        # faulted or unreachable off its dock for STRANDED_S ends here, its rooms kept as incomplete. No robot command.
+        # faulted or unreachable off its dock for STRANDED_S ends here, its rooms kept as incomplete. Nothing moves the
+        # robot; a reachable one gets its mode and suction back from finish() as any ended run does (it beeps).
         if D.get("phase") in ("running", "docking", "cancelled"):
             # A robot that reported a fault (a jammed brush) keeps its run open until a person clears it and it docks:
             # that stays on the screens as "stopped … after the robot reported error". Only a stopped or unreachable one times out.

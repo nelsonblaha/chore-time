@@ -3938,7 +3938,7 @@ class RobotLocatorFreshness(unittest.TestCase):
 
     def fresh(self):
         L = self.loc.Locator(self.g)
-        L.position = lambda vac: self.pos
+        L.position = lambda vac, max_age=None: self.pos
         for x in range(9000, 11000, 100):
             L.learn(self.V, x, 10000, "Kitchen")
         return L
@@ -4247,7 +4247,7 @@ class RobotLocatorFreshness(unittest.TestCase):
     def fresh_from(self, learned):
         (self.tmp / "robot_map.json").write_text(json.dumps(learned))
         L = self.loc.Locator(self.g)
-        L.position = lambda vac: self.pos
+        L.position = lambda vac, max_age=None: self.pos
         return L
 
     def test_a_room_drawn_in_two_parts_and_stray_cells_outside_the_house(self):
