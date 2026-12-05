@@ -417,7 +417,7 @@ class Upstairs(unittest.TestCase):
         self.assertEqual(sorted(launch["rooms"]), ["Hall", "Study", "Study Closet"])
         st = self.p.segment_status()
         self.assertEqual(st["Bedroom"]["why"], "a guest is staying here")
-        self.assertIn("vacuum unsafe", st["Bath"]["why"])
+        self.assertIn("Messy", st["Bath"]["why"])
 
     def test_room_behind_an_untidy_room_is_blocked_even_when_incomplete(self):
         self.tidy["study"] = {"state": "untidy"}
@@ -428,7 +428,7 @@ class Upstairs(unittest.TestCase):
         st = self.p.segment_status()
         self.assertEqual(st["Study Closet"]["block_kind"], "transit")
         self.assertEqual(st["Study Closet"]["blocked_by"], "Study")
-        self.assertEqual(st["Study Closet"]["why"], "behind Study, which is vacuum unsafe")
+        self.assertEqual(st["Study Closet"]["why"], "behind Study, which is messy")
         self.assertFalse(st["Study Closet"]["eligible"])
 
     def test_room_behind_a_guest_room_inherits_the_guest_block(self):
@@ -509,7 +509,7 @@ class Upstairs(unittest.TestCase):
         for seg in ("Bath", "Study", "Study Closet", "Bedroom"):
             self.assertFalse(st[seg]["eligible"], seg)
             self.assertEqual(st[seg]["block_kind"], "transit")
-            self.assertEqual(st[seg]["why"], "every way from Hall crosses Hall (vacuum unsafe)")
+            self.assertEqual(st[seg]["why"], "every way from Hall crosses Hall (messy)")
         self.assertEqual(st["Hall"]["block_kind"], "untidy")
         self.assertIsNone(self.run_until_start()[0])
         self.assertIn("Bath", self.p.room_holds(["Bath"], explicit=True))      # an explicit target can't skip it
@@ -535,7 +535,7 @@ class Upstairs(unittest.TestCase):
                 "segment": row["segment"], "spaces": spaces, "names": names, "dock": "Hall",
                 "reason": "unsteerable_route_risk",
                 "blockers": [{"segment": "Bath", "spaces": ["bath"], "names": ["Bath"], "unavoidable": False}],
-                "why": "the robot could go from Hall through Bath (vacuum unsafe); it can't be kept to the clean way"})
+                "why": "the robot could go from Hall through Bath (messy); it can't be kept to the clean way"})
         self.tidy["study_closet"] = {"state": "unknown"}  # legacy unknown maps to the sole fail-safe level
         remaining = self.p.route_faults(self.p.segment_status())
         self.assertEqual([row["segment"] for row in remaining], ["Study"])
@@ -977,6 +977,36 @@ class Upstairs(unittest.TestCase):
         self.assertTrue(access["ok"])
         self.assertTrue(all(r.get("timing") for r in access["reasons"]))
 
+    def test_presence_uses_the_autopilot_threshold_and_skips_room_level_requests(self):
+        """ha-5 20087: the 10-minute settled-elsewhere threshold, not a fixed 20; and a room-level Clean when vacant
+        does not wait for the whole floor, so it gets no floor presence reason."""
+        self.occ({})
+        self.settled_elsewhere(vacancy_s=12 * 60)
+        self.p.D["occ_quiet_since"] = self.now[0] - 12 * 60
+        self.p.publish({}, "docked", None)
+        self.assertEqual(self.posts[-1][2]["segments"]["Bath"]["access"]["reasons"], [])
+        self.p.D["occ_quiet_since"] = self.now[0] - 4 * 60
+        self.p.publish({}, "docked", None)
+        reasons = self.posts[-1][2]["segments"]["Bath"]["access"]["reasons"]
+        self.assertEqual([r["text"] for r in reasons], ["upstairs quiet 4 of 10 min"])
+        self.va.ROOM_LEVEL_REQUESTS = True
+        self.button("map_vacant_on", ["Bath"], "vacant-bath")
+        self.p.publish({}, "docked", None)
+        rows = self.posts[-1][2]["segments"]
+        self.assertEqual(rows["Bath"]["access"]["reasons"], [])
+        self.assertEqual([r["kind"] for r in rows["Hall"]["access"]["reasons"]], ["presence"])
+
+    def test_summary_carries_what_stops_the_robot_and_what_it_waits_for(self):
+        """Ben 12-04 dropped the access rows; one line says it, in his words (Messy, Vacuumable, Tidy)."""
+        self.S("binary_sensor.study_hall_door", "off")
+        self.S("binary_sensor.study_bath_door", "off")
+        self.occ({"hall": "occupied"})
+        self.p.publish({}, "docked", None)
+        rows = self.posts[-1][2]["segments"]
+        self.assertTrue(rows["Study"]["summary"].startswith("Its doors are closed; "))
+        self.assertIn("; waits: someone is on upstairs", rows["Study"]["summary"])
+        self.assertEqual(rows["Bath"]["summary"][:1], rows["Bath"]["summary"][:1].upper())
+
     def test_sleep_protection_is_named_but_not_offered_as_a_toggle(self):
         self.va.SLEEP_PROTECTION = {"Bedroom": "binary_sensor.resting"}
         self.S("binary_sensor.resting", "on")
@@ -1245,7 +1275,7 @@ class Upstairs(unittest.TestCase):
         result = self.clean_now("long", [], "whole-1")
         self.assertTrue(result["ok"])
         self.assertEqual(result["rooms"], ["Hall", "Study", "Study Closet"])
-        self.assertIn("Bath (vacuum unsafe)", result["why"])
+        self.assertIn("Bath (messy)", result["why"])
         self.assertIn("Bedroom", result["why"])
         calls = self.tick()
         launch = next(d for svc, d in calls if svc == "script.vacuum_clean_rooms")

@@ -74,7 +74,7 @@ BUTTON_READY_SPACES = {}  # physical button source -> extra tidy-space ids it ce
 SEG_CHORE = {}   # robot segment name -> chore whose passed tidy makes it eligible (others: never automatic)
 DOCK_SEGMENT = None
 TRANSIT = {}     # segment -> robot rooms every route from the dock to it must cross
-ROUTE_KIND_TEXT = {"untidy": "vacuum unsafe", "guest": "a guest is staying there",
+ROUTE_KIND_TEXT = {"untidy": "messy", "guest": "a guest is staying there",
                    "sleep": "protected for sleep", "chore": "a kid's job is in progress there"}
 ROUTE_WALK_LIMIT = 200000   # simple routes explored per check; past this the map is treated as unusable (held)
 MOP = set()      # segments that get vacuum + mop; the rest vacuum only
@@ -929,7 +929,7 @@ class Pilot:
             elif seg in blocked_other:
                 skipped.append(seg + " (" + why + ")")
             elif seg in untidy:
-                skipped.append(seg + " (vacuum unsafe)")
+                skipped.append(seg + " (messy)")
             else:
                 rooms.append(seg)
         return rooms, False, skipped
@@ -1195,7 +1195,7 @@ class Pilot:
         if body.get("map_room") is None:
             return {"ok": False, "rooms": [], "why": "marking a room ready requires the selected floorplan room"}
         result = {"ok": True, "action": "marked_ready", "rooms": rooms,
-                  "why": "Marked vacuum ready: " + ", ".join(rooms)}
+                  "why": "Marked Vacuumable: " + ", ".join(rooms)}
         self._remember_button_result(request_id, result, now, physical_clean=body)
         self.log("map_marked_ready", request_id=request_id, rooms=rooms)
         self.save()
@@ -1568,7 +1568,11 @@ class Pilot:
         return now - self.D["occ_quiet_since"], "presence tracker"
 
     def start_quiet_s(self, now=None):
-        """Required measured floor vacancy for an ordinary automatic start.
+        """Required measured floor vacancy for an ordinary automatic start (the start decision's seam)."""
+        return self.quiet_threshold(now)
+
+    def quiet_threshold(self, now=None):
+        """Required measured floor vacancy for an ordinary automatic start. Read-only; the panel shows it too.
 
         HA may positively attest that everybody has settled on the other floor.  That fact only selects the shorter
         threshold; elapsed time still comes exclusively from occ_quiet()'s current-vacancy clock.  Missing, stale,
@@ -1947,7 +1951,7 @@ class Pilot:
             elif messy:
                 d["block_kind"] = "untidy"
                 d["tidiness_block"] = "vacuum_unsafe"
-                d["why"] = "vacuum unsafe (%s): clear the floor first" % ", ".join(messy)
+                d["why"] = "Messy (%s): clear the floor first" % ", ".join(messy)
                 d["blocked"] = True
             elif seg in incomplete:
                 d["eligible"], d["why"] = True, "unfinished from an interrupted run"
@@ -2001,7 +2005,7 @@ class Pilot:
                 root = source.get("transit_root") or blocker
                 kind = source.get("transit_block_kind") or source.get("block_kind")
                 detail = {
-                    "untidy": "is vacuum unsafe",
+                    "untidy": "is messy",
                     "guest": "has a guest staying there",
                     "sleep": "is protected for sleep",
                     "chore": "has a kid's job in progress or waiting for a check",
@@ -2068,11 +2072,11 @@ class Pilot:
             who = who or "presence tracker"
         else:
             quiet, who = self.quiet_for()                        # the sensor path keeps no clock of its own
-        presence = None
-        if quiet is None or quiet < START_QUIET_S:
+        presence, need = None, self.quiet_threshold(time.time())
+        if quiet is None or quiet < need:
             presence = ("%s is not known to be empty (%s)" % (FLOOR, who or "no evidence") if quiet is None else
                         "someone is on %s (%s)" % (FLOOR, who or "presence") if quiet <= 0 else
-                        "%s quiet %d of %d min" % (FLOOR, quiet // 60, START_QUIET_S // 60))
+                        "%s quiet %d of %d min" % (FLOOR, quiet // 60, need // 60))
         for seg, d in out.items():
             reasons = []
             if hold:
@@ -2095,13 +2099,21 @@ class Pilot:
                 reasons.append({"kind": "transit", "text": d.get("why") or "the way in is blocked"})
             if d.get("vacancy_hold"):
                 reasons.append({"kind": "vacancy", "text": d.get("why"), "timing": True})
-            if presence:
+            # A room-level Clean when vacant waits on its own clearance (already in why), not on the whole floor.
+            if presence and not (ROOM_LEVEL_REQUESTS and plans.get(seg) == "vacant"):
                 reasons.append({"kind": "presence", "text": presence, "timing": True})
             for r in reasons:      # only a helper switch is the dashboard's to flip; sleep protection is derived
                 if r.get("entity"):
                     r["toggle"] = r["entity"].startswith("input_boolean.")
             d["plan"] = plans.get(seg, "auto")
             d["access"] = {"ok": not [r for r in reasons if not r.get("timing")], "reasons": reasons}
+            # One line for the panel (Ben 12-04 dropped the access rows): what stops the robot that why does not
+            # already say, then why, then what it waits for.
+            extra = [r["text"] for r in reasons if r["kind"] in ("operator_hold", "closed", "occupied")]
+            waits = [r["text"] for r in reasons if r["kind"] == "presence"]
+            line = "; ".join(extra + [d.get("why") or ""] + (["waits: " + waits[0]] if waits else []))
+            line = line.strip("; ").replace("; ; ", "; ")
+            d["summary"] = line[:1].upper() + line[1:]
 
     def route_barriers(self, status):
         """Rooms the robot must never cross on its way somewhere else: {segment: {"kinds": [...], "spaces": [...]}}.
@@ -2127,7 +2139,7 @@ class Pilot:
             bits = []
             if b["spaces"]:
                 tiles = [names.get(x, x) for x in b["spaces"]]
-                bits.append(("%s vacuum unsafe" % " and ".join(tiles)) if tiles != [b["segment"]] else "vacuum unsafe")
+                bits.append(("%s messy" % " and ".join(tiles)) if tiles != [b["segment"]] else "messy")
             bits += [ROUTE_KIND_TEXT[k] for k in b["kinds"] if k != "untidy"]
             named.append("%s (%s)" % (b["segment"], "; ".join(bits)))
         if reason == "unsteerable_route_risk":
@@ -2594,7 +2606,7 @@ class Pilot:
             elif name in untidy and (not explore or UNTIDY_BLOCKS or rule.get("robot_catch")):
                 # a tidiness-check probe may enter an untidy room only on a robot whose untidy rooms don't block;
                 # a probe saved before untidy rooms blocked is held like any other run
-                holds[name] = name + ": vacuum unsafe"
+                holds[name] = name + ": messy"
         return holds
 
     def manual_wait(self, vs, incl, now):
@@ -2738,7 +2750,7 @@ class Pilot:
         """Hold a room when the robot has been SEEN to cross a held room on at least half of its runs there (three
         runs or more), or when a run to it had to be ended because the robot lingered in a held room (stray: once). This only ever adds a hold: the passage graph already holds a room when any possible way to it
         crosses a held room, and what was seen covers the ways the graph does not know."""
-        words = {"untidy": "is vacuum unsafe", "guest": "has a guest staying there",
+        words = {"untidy": "is messy", "guest": "has a guest staying there",
                  "sleep": "is protected for sleep", "chore": "has a kid's job in progress or waiting for a check"}
         for seg, row in out.items():
             learned = (self.D.get("routes") or {}).get(seg)

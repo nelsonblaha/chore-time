@@ -3322,7 +3322,7 @@ class Vacuum(unittest.TestCase):
         p.learned_route_blocks(rows, {"Living Room": {"kinds": ["untidy"], "spaces": []}})
         self.assertEqual((rows["Hall"]["blocked"], rows["Hall"]["blocked_by"], rows["Hall"]["why"]),
                          (True, "Living Room", "the robot went through Living Room on 3 of its 3 runs to this room, "
-                                               "and Living Room is vacuum unsafe"))
+                                               "and Living Room is messy"))
         self.assertTrue(rows["Kitchen"]["eligible"])            # no runs learned for it: untouched
         p.D["routes"]["Hall"]["runs"] = 2                       # two runs are not yet a habit
         rows = {"Hall": {"eligible": True}}
@@ -3342,7 +3342,7 @@ class Vacuum(unittest.TestCase):
 
     def test_a_robot_that_lingers_in_a_held_room_it_was_not_sent_to_is_sent_home(self):
         va, p = self.va, self.p
-        held = {"Living Room": "Living Room: vacuum unsafe"}
+        held = {"Living Room": "Living Room: messy"}
         p.room_holds = lambda rooms, explicit, explore=False: {} if explicit else {r: held[r] for r in rooms if r in held}
         go = lambda room, secs=20: (p.D.update(cur=room), self.now.__setitem__(0, self.now[0] + secs), p.stray(self.now[0]))[-1]
         p.D.update(phase="running", run_kind="auto", run_started=self.now[0], launched=["Hall"], gi=0,
@@ -3356,7 +3356,7 @@ class Vacuum(unittest.TestCase):
             self.assertIsNone(go("Kitchen"))                     # a room that is not held costs nothing
         for _ in range(8):
             self.assertIsNone(go("Living Room"))
-        self.assertEqual(go("Living Room"), "strayed: sent to Hall, the robot spent 5 min in Living Room (vacuum unsafe)")
+        self.assertEqual(go("Living Room"), "strayed: sent to Hall, the robot spent 5 min in Living Room (messy)")
         self.assertEqual((p.D["last_event"]["action"], p.D["last_event"]["excursion_s"], p.D["last_event"]["run_s"]),
                          ("stray", 180, 340))
         self.assertEqual(p.D["routes"]["Hall"]["strayed"], {"Living Room": 1})
@@ -3386,12 +3386,12 @@ class Vacuum(unittest.TestCase):
         p.learned_route_blocks(rows, {"Living Room": {"kinds": ["untidy"], "spaces": []}})
         self.assertEqual((rows["Hall"]["blocked_by"], rows["Hall"]["why"]),
                          ("Living Room", "sent to this room the robot strayed into Living Room for minutes (1 run ended "
-                                         "for it), and Living Room is vacuum unsafe"))
+                                         "for it), and Living Room is messy"))
         p.D["routes"]["Hall"]["stray_note"] = "seen on an earlier run"       # a record entered by hand says so
         rows = {"Hall": {"eligible": True}}
         p.learned_route_blocks(rows, {"Living Room": {"kinds": ["untidy"], "spaces": []}})
         self.assertEqual(rows["Hall"]["why"], "sent to this room the robot strayed into Living Room for minutes (seen "
-                                              "on an earlier run), and Living Room is vacuum unsafe")
+                                              "on an earlier run), and Living Room is messy")
         rows = {"Hall": {"eligible": True}}
         p.learned_route_blocks(rows, {})                         # Living Room tidy again: the Hall is free
         self.assertTrue(rows["Hall"]["eligible"])
