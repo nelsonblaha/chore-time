@@ -886,6 +886,41 @@ class Upstairs(unittest.TestCase):
         self.assertEqual(self.p.D["groups"], [])
         self.assertNotIn("script.vacuum_clean_rooms", [service for service, _ in self.calls])
 
+    def test_back_to_autopilot_withdraws_both_requests_and_publishes_the_plan(self):
+        """Ben 12-04: the room panel's three-way plan, and an explicit return to the autopilot's judgement."""
+        self.S("input_text.up_requests", '{"Hall": %d}' % (self.now[0] - 60))
+        self.button("map_now_on", ["Bath"], "now-bath")
+        self.button("map_vacant_on", ["Bath"], "vacant-bath")
+        self.S("input_text.up_requests", '{"Bath": %d, "Hall": %d}' % (self.now[0], self.now[0] - 60))
+        self.p.publish({}, "docked", None)
+        rows = self.posts[-1][2]["segments"]
+        self.assertEqual((rows["Bath"]["plan"], rows["Hall"]["plan"], rows["Study"]["plan"]), ("now", "vacant", "auto"))
+        calls = len(self.calls)
+        result = self.button("map_auto", ["Bath"], "auto-bath")
+        self.assertEqual((result["action"], result["changed"]), ("map_auto", ["Bath"]))
+        self.assertEqual(self.p.D["manual_queue"], [])
+        self.assertEqual(set(self.p.room_requests()), {"Hall"})
+        self.assertEqual(self.button("map_auto", ["Bath"], "auto-bath"), result)     # idempotent by request id
+        robot = [svc for svc, _ in self.calls[calls:] if svc.startswith("vacuum.") or svc.startswith("script.")]
+        self.assertEqual(robot, [])                                                  # no robot command
+        self.S("input_text.up_requests", '{"Hall": %d}' % (self.now[0] - 60))
+        self.p.publish({}, "docked", None)
+        self.assertEqual(self.posts[-1][2]["segments"]["Bath"]["plan"], "auto")
+
+    def test_access_lists_every_reason_with_its_control(self):
+        self.S("input_boolean.bedroom_guest", "on")
+        self.p.operator_hold = "held by hand"
+        self.p.publish({"operator_hold": True, "why": "held by hand"}, "docked", None)
+        access = self.posts[-1][2]["segments"]["Bedroom"]["access"]
+        self.assertFalse(access["ok"])
+        kinds = {r["kind"]: r for r in access["reasons"]}
+        self.assertEqual(set(kinds), {"operator_hold", "guest"})
+        self.assertEqual(kinds["guest"]["entity"], "input_boolean.bedroom_guest")
+        self.p.operator_hold = None
+        self.S("input_boolean.bedroom_guest", "off")
+        self.p.publish({}, "docked", None)
+        self.assertEqual(self.posts[-1][2]["segments"]["Bath"]["access"], {"ok": True, "reasons": []})
+
     def test_map_now_off_removes_only_selected_queued_rooms(self):
         self.button("map_vacant_on", ["Bath"], "keep-vacant")
         self.button("map_now_on", ["Bath", "Bedroom"], "now-pair")

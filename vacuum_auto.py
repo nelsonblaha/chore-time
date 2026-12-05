@@ -1162,6 +1162,25 @@ class Pilot:
         self._publish_button_result(result)
         return result
 
+    def _map_auto(self, rooms, request_id, now):
+        """Return rooms to the autopilot's own judgement: withdraw any Clean now and Clean when vacant for them.
+        Sends no robot command; a room already being cleaned finishes its current pass."""
+        cleared = self._map_now_off(rooms, request_id + ":now", now)
+        vacated = self._map_vacancy_set("map_vacant_off", rooms, request_id + ":vacant", now, {})
+        changed = sorted(set(cleared.get("changed") or []) | set(vacated.get("changed") or []))
+        why = ("Back to the autopilot for " + ", ".join(rooms)) + (
+            "; withdrew requests for " + ", ".join(changed) if changed else "; nothing was requested")
+        if cleared.get("active_finishing") or vacated.get("active_finishing"):
+            why += "; a room already being cleaned finishes its current pass"
+        result = {"ok": cleared.get("ok") and vacated.get("ok"), "action": "map_auto", "rooms": rooms,
+                  "changed": changed, "why": why,
+                  "whole_floor_unchanged": cleared.get("whole_floor_unchanged") or []}
+        self._remember_button_result(request_id, result, now)
+        self.log("map_back_to_autopilot", request_id=request_id, rooms=rooms, changed=changed)
+        self.save()
+        self._publish_button_result(result)
+        return result
+
     def _cancel_button_work(self, request_id, now, supplied):
         """Forget committed planner work and make a best-effort dock command, without touching the other floor."""
         D = self.D
@@ -1207,7 +1226,7 @@ class Pilot:
         gesture = str(body.get("gesture") or "")
         request_id = str(body.get("request_id") or "").strip()[:160]
         supplied = body.get("rooms")
-        map_gestures = ("map_now_on", "map_now_off", "map_vacant_on", "map_vacant_off")
+        map_gestures = ("map_now_on", "map_now_off", "map_vacant_on", "map_vacant_off", "map_auto")
         if gesture not in ("single", "double", "long", "cancel", "maintenance_probe", "summon") + map_gestures:
             return {"ok": False, "rooms": [], "why": "unknown gesture"}
         if not request_id:
@@ -1252,6 +1271,8 @@ class Pilot:
         # Floorplan controls are explicit idempotent set operations.  They never inherit the physical remote's
         # busy-floor cancel/dock behavior and never change the other kind of request.
         if gesture in map_gestures:
+            if gesture == "map_auto":
+                return self._map_auto(supplied, request_id, now)
             if gesture.startswith("map_vacant_"):
                 return self._map_vacancy_set(gesture, supplied, request_id, now, body)
             if gesture == "map_now_on":
@@ -1994,7 +2015,42 @@ class Pilot:
                 if seg in out:
                     out[seg].update(eligible=False, explore=False, vacancy_hold="whole_house",
                                     why="stair-adjacent room waits for confirmed whole-house vacancy")
+        self.room_panel(out)
         return out
+
+    def room_plans(self):
+        """Each room's explicit request: 'now' (queued or held Clean now), 'vacant' (Clean when vacant) or 'auto'."""
+        now_rooms = {room for item in (self.D.get("manual_queue") or []) + (self.D.get("held_manual") or [])
+                     for room in ((SEGMENTS if item.get("whole_floor") else item.get("rooms")) or [])}
+        vacant = set(self.room_requests())
+        return {seg: ("now" if seg in now_rooms else "vacant" if seg in vacant else "auto") for seg in SEGMENTS}
+
+    def room_panel(self, out):
+        """Per room, for the floorplan's Clean panel (Ben 12-04): the explicit plan, and every reason the robot
+        cannot go in now, each with the one control that fixes it where there is one. Read-only; decides nothing."""
+        plans = self.room_plans()
+        sealed = self.sealed_segments() if OCC else set()
+        hold = getattr(self, "operator_hold", None)
+        for seg, d in out.items():
+            reasons = []
+            if hold:
+                reasons.append({"kind": "operator_hold", "text": str(hold)})
+            if d.get("unsafe_spaces") and UNTIDY_BLOCKS:
+                reasons.append({"kind": "untidy", "text": "floor not picked up", "spaces": d["unsafe_spaces"]})
+            if GUESTS.get(seg) and self.get(GUESTS[seg]).get("state") == "on":
+                reasons.append({"kind": "guest", "text": "guest mode is on", "entity": GUESTS[seg]})
+            if seg in SLEEP_PROTECTION and self.get(SLEEP_PROTECTION[seg]).get("state") != "off":
+                reasons.append({"kind": "sleep", "text": "sleep protection", "entity": SLEEP_PROTECTION[seg]})
+            if d.get("block_kind") == "chore":
+                reasons.append({"kind": "chore", "text": "a kid's job here is in progress or waiting for a check"})
+            if seg in sealed:
+                reasons.append({"kind": "occupied", "text": "someone is in the room"})
+            if d.get("block_kind") == "transit":
+                reasons.append({"kind": "transit", "text": d.get("why") or "the way in is blocked"})
+            if d.get("vacancy_hold"):
+                reasons.append({"kind": "vacancy", "text": d.get("why")})
+            d["plan"] = plans.get(seg, "auto")
+            d["access"] = {"ok": not reasons, "reasons": reasons}
 
     def route_barriers(self, status):
         """Rooms the robot must never cross on its way somewhere else: {segment: {"kinds": [...], "spaces": [...]}}.
