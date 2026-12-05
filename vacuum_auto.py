@@ -2097,6 +2097,9 @@ class Pilot:
                 reasons.append({"kind": "vacancy", "text": d.get("why"), "timing": True})
             if presence:
                 reasons.append({"kind": "presence", "text": presence, "timing": True})
+            for r in reasons:      # only a helper switch is the dashboard's to flip; sleep protection is derived
+                if r.get("entity"):
+                    r["toggle"] = r["entity"].startswith("input_boolean.")
             d["plan"] = plans.get(seg, "auto")
             d["access"] = {"ok": not [r for r in reasons if not r.get("timing")], "reasons": reasons}
 

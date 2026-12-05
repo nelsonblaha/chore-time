@@ -969,13 +969,20 @@ class Upstairs(unittest.TestCase):
         self.assertFalse(access["ok"])
         kinds = {r["kind"]: r for r in access["reasons"] if not r.get("timing")}
         self.assertEqual(set(kinds), {"operator_hold", "guest"})
-        self.assertEqual(kinds["guest"]["entity"], "input_boolean.bedroom_guest")
+        self.assertEqual((kinds["guest"]["entity"], kinds["guest"]["toggle"]), ("input_boolean.bedroom_guest", True))
         self.p.operator_hold = None
         self.S("input_boolean.bedroom_guest", "off")
         self.p.publish({}, "docked", None)
         access = self.posts[-1][2]["segments"]["Bath"]["access"]
         self.assertTrue(access["ok"])
         self.assertTrue(all(r.get("timing") for r in access["reasons"]))
+
+    def test_sleep_protection_is_named_but_not_offered_as_a_toggle(self):
+        self.va.SLEEP_PROTECTION = {"Bedroom": "binary_sensor.resting"}
+        self.S("binary_sensor.resting", "on")
+        self.p.publish({}, "docked", None)
+        sleep = [r for r in self.posts[-1][2]["segments"]["Bedroom"]["access"]["reasons"] if r["kind"] == "sleep"]
+        self.assertEqual([(r["entity"], r["toggle"]) for r in sleep], [("binary_sensor.resting", False)])
 
     def test_access_shows_floor_presence_as_timing_without_closing_the_room(self):
         """HA 19947: the panel derives nothing, so what holds the autopilot is named too, marked as timing:
