@@ -612,7 +612,7 @@ class Upstairs(unittest.TestCase):
         self.S("input_text.up_requests", json.dumps({"Bath": self.now[0]}))
         self.occ({"bedroom": "occupied"})                                    # someone elsewhere upstairs
         self.assertIsNone(self.run_until_start()[0])
-        self.assertEqual(self.p.segment_status()["Bath"]["why"], "requested · goes next time the floor is empty 20 min")
+        self.assertEqual(self.p.segment_status()["Bath"]["why"], "Next vacant · goes next time the floor is empty 20 min")
         self.assertIn("waiting for upstairs to be empty", self.posts[-1][2]["why"])
         self.occ({})
         launch, _ = self.run_until_start()
@@ -913,7 +913,7 @@ class Upstairs(unittest.TestCase):
         result = self.button("map_auto", ["Bath"], "auto-floor")
         self.assertFalse(result["ok"])
         self.assertEqual(result["whole_floor_unchanged"], ["Bath"])
-        self.assertIn("whole-floor Clean now", result["why"])
+        self.assertIn("whole-floor Now", result["why"])
         self.assertTrue(result["why"].startswith("Not fully back"))
         self.p.publish({}, "docked", None)
         self.assertEqual(self.posts[-1][2]["segments"]["Bath"]["plan"], "now")

@@ -1026,7 +1026,7 @@ class Pilot:
         already = [room for room in rooms if room not in changed]
         if changed and not self._write_room_requests(changed, want, now):
             return {"ok": False, "action": "rejected", "rooms": [],
-                    "why": "this floor has no Clean when vacant request store"}
+                    "why": "this floor has no Next vacant request store"}
         active, future_withdrawn = [], []
         if self.D.get("run_kind") == "request" and self.D.get("phase") != "idle":
             groups = self.D.get("groups") or []
@@ -1046,8 +1046,8 @@ class Pilot:
                 if self.D.get("phase") == "between" and i + 1 >= len(self.D["groups"]):
                     self.finish("done", now)
         word = "selected" if want else "deselected"
-        why = "Clean when vacant %s for %s" % (word, ", ".join(changed)) if changed else \
-            "Clean when vacant already %s for %s" % ("selected" if want else "off", ", ".join(rooms))
+        why = "Next vacant %s for %s" % (word, ", ".join(changed)) if changed else \
+            "Next vacant already %s for %s" % ("selected" if want else "off", ", ".join(rooms))
         if active and not want:
             why += "; already-active rooms finish their current run but will not remain requested"
         if future_withdrawn:
@@ -1074,8 +1074,8 @@ class Pilot:
             queue.append({"id": request_id, "gesture": "map_now_on", "source": "map", "rooms": changed,
                           "whole_floor": False, "native_requested": False, "one_at_time": False,
                           "created": now, "attempts": 0, "next_attempt": 0})
-        why = ("Clean now queued for " + ", ".join(changed)) if changed else \
-            ("Clean now already selected for " + ", ".join(rooms))
+        why = ("Now queued for " + ", ".join(changed)) if changed else \
+            ("Now already selected for " + ", ".join(rooms))
         if changed and busy:
             why += "; it will run behind current robot work"
         if already:
@@ -1146,8 +1146,8 @@ class Pilot:
                 self.finish("done", now)
 
         unchanged = [room for room in rooms if room not in changed and room not in whole_floor]
-        why = ("Clean now deselected for " + ", ".join(sorted(changed))) if changed else \
-            ("Clean now was not selected for " + ", ".join(rooms))
+        why = ("Now deselected for " + ", ".join(sorted(changed))) if changed else \
+            ("Now was not selected for " + ", ".join(rooms))
         if active_finishing:
             why += "; already-active rooms finish their current pass, with future groups and retries removed"
         if whole_floor:
@@ -1175,7 +1175,7 @@ class Pilot:
         why += ("; withdrew requests for " + ", ".join(changed)) if changed else (
             "; nothing was requested" if ok else "")
         if whole:
-            why += ("; %s stays in the queued whole-floor Clean now, which can only be cancelled for the whole floor"
+            why += ("; %s stays in the queued whole-floor Now, which can only be cancelled for the whole floor"
                     % ", ".join(whole))
         for reason in failed:
             why += "; " + str(reason)
@@ -1338,7 +1338,7 @@ class Pilot:
         if gesture != "double":
             if not marked and not self._write_room_requests(rooms, True, now):
                 return {"ok": False, "action": "rejected", "rooms": [],
-                        "why": "this floor has no Clean when vacant request store"}
+                        "why": "this floor has no Next vacant request store"}
             result = {"ok": True, "action": "queued_when_vacant", "rooms": rooms,
                       "why": ("already queued for the next vacancy" if marked else "queued for the next vacancy") +
                              ("; skipped " + ", ".join(skipped) if skipped else "")}
@@ -1956,12 +1956,12 @@ class Pilot:
             elif seg in incomplete:
                 d["eligible"], d["why"] = True, "unfinished from an interrupted run"
             elif seg in requests and not ROOM_LEVEL_REQUESTS:
-                d["eligible"], d["why"] = True, "requested"
+                d["eligible"], d["why"] = True, "Next vacant"
             elif seg in requests:
                 clearance = self.request_clearance([seg], now)
                 d["eligible"] = True
                 d["request_clearance"] = clearance
-                d["why"] = "requested: " + (clearance["why"] if clearance.get("allowed") else
+                d["why"] = "Next vacant: " + (clearance["why"] if clearance.get("allowed") else
                                                 "waiting for whole-floor vacancy; " + clearance["why"])
             elif sch.get("nightly_after") and self.nightly_due(sch, last):
                 d["eligible"], d["why"] = True, "nightly" + (" (dinner was eaten here)" if sch.get("needs_dinner") else "")
