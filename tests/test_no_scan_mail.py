@@ -76,6 +76,8 @@ class NoScanMailTest(unittest.TestCase):
         self.assertEqual((row["by"], row["ha_user"]), ("ha_panel", "shared-panel"))
         self.assertEqual(self.app.post("/api/no_scan_mail", {"by": "kid1"},
                                        headers={"X-HA-User": "shared-panel"})[0], 400)   # no claiming a name
+        self.app.s.HA["user_kids"] = {"kid-login": ["kid1"]}                       # ha-5 20671: a kid's own login
+        self.assertEqual(self.app.post("/api/no_scan_mail", {}, headers={"X-HA-User": "kid-login"})[0], 400)
 
     def test_mail_scan_is_a_top_level_attribute_of_the_state_sensor(self):
         """ha-ui 20649: the Sun Room phone's button card reads top-level attributes only."""

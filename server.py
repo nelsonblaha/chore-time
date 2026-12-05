@@ -7265,7 +7265,8 @@ class H(BaseHTTPRequestHandler):
                 mapped_ = [mapped_] if isinstance(mapped_, str) else (mapped_ or [])
                 by_ = next((x for x in mapped_ if x in insp), by_)
             relay_ = self.client_address[0] in ("127.0.0.1", "::1") and bool(self.headers.get("X-HA-User"))
-            if by_ not in insp and relay_ and not by_:
+            kid_login_ = str(self.headers.get("X-HA-User") or "") in (HA.get("user_kids") or {})
+            if by_ not in insp and relay_ and not by_ and not kid_login_:
                 by_ = "ha_panel"   # a shared HA screen (Ben asked for the Sun Room phone); ha_user says which one
             elif by_ not in insp:
                 return self.send(400, {"error": "grown-ups only"})
