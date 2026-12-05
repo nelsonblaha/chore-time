@@ -1007,6 +1007,12 @@ class Upstairs(unittest.TestCase):
         self.assertTrue(rows["Study"]["summary"].startswith("Its doors are closed; "))
         self.assertIn("; waits: someone is on upstairs", rows["Study"]["summary"])
         self.assertEqual(rows["Bath"]["summary"][:1], rows["Bath"]["summary"][:1].upper())
+        self.tidy["bedroom"] = {"state": "untidy"}                  # ha-5 20148: both reasons show, whichever wins why
+        self.S("input_boolean.bedroom_guest", "on")
+        self.p.publish({}, "docked", None)
+        row = self.posts[-1][2]["segments"]["Bedroom"]
+        self.assertEqual(row["summary"].count(row["why"]), 1)
+        self.assertIn("Messy (bedroom)", row["summary"])  # the reason why does not state still shows
 
     def test_sleep_protection_is_named_but_not_offered_as_a_toggle(self):
         self.va.SLEEP_PROTECTION = {"Bedroom": "binary_sensor.resting"}

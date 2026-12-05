@@ -2089,7 +2089,8 @@ class Pilot:
             if hold:
                 reasons.append({"kind": "operator_hold", "text": str(hold)})
             if d.get("unsafe_spaces") and UNTIDY_BLOCKS:
-                reasons.append({"kind": "untidy", "text": "floor not picked up", "spaces": d["unsafe_spaces"]})
+                reasons.append({"kind": "untidy", "text": "Messy (%s)" % ", ".join(d["unsafe_spaces"]),
+                                "spaces": d["unsafe_spaces"]})
             if GUESTS.get(seg) and self.get(GUESTS[seg]).get("state") == "on":
                 reasons.append({"kind": "guest", "text": "guest mode is on", "entity": GUESTS[seg]})
             if seg in SLEEP_PROTECTION and self.get(SLEEP_PROTECTION[seg]).get("state") != "off":
@@ -2116,7 +2117,8 @@ class Pilot:
             d["access"] = {"ok": not [r for r in reasons if not r.get("timing")], "reasons": reasons}
             # One line for the panel (Ben 12-04 dropped the access rows): what stops the robot that why does not
             # already say, then why, then what it waits for.
-            extra = [r["text"] for r in reasons if r["kind"] in ("operator_hold", "closed", "occupied")]
+            said = d.get("block_kind")          # why already states this one (and vacancy's text is why itself)
+            extra = [r["text"] for r in reasons if not r.get("timing") and r["kind"] != said]
             waits = [r["text"] for r in reasons if r["kind"] == "presence"]
             line = "; ".join(extra + [d.get("why") or ""] + (["waits: " + waits[0]] if waits else []))
             line = line.strip("; ").replace("; ; ", "; ")
