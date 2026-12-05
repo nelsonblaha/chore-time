@@ -3959,6 +3959,7 @@ def push_state_sensor(state=None, last_result=None):
              "music_block": state.get("music_block"),
              "spotify_volume_cap": state.get("spotify_volume_cap", 100),
              "spotify_exempt_rooms": state.get("spotify_exempt_rooms", []),
+             "mail_scan": state.get("mail_scan"),
              "calendar": state.get("calendar"), "packing_game": state.get("packing_game"),
              "packing_up_next": state.get("packing_up_next"), "departure_display": state.get("departure_display"),
              "departure_house_tasks": state.get("departure_house_tasks"),
@@ -4008,6 +4009,7 @@ def push_state_sensor(state=None, last_result=None):
                               {"version": attrs.get("version"), "last_result": attrs.get("last_result"),
                                "spotify_volume_cap": attrs.get("spotify_volume_cap", 100),
                                "spotify_exempt_rooms": attrs.get("spotify_exempt_rooms", []),
+                               "mail_scan": attrs.get("mail_scan"),   # top level for the Sun Room phone's button
                                "hub_child_sessions": hub_child_sessions_manifest()})
     except Exception as ex:  # noqa: BLE001
         print("HA state push failed", ex, flush=True)
@@ -7260,7 +7262,10 @@ class H(BaseHTTPRequestHandler):
                 mapped_ = (HA.get("user_adults") or {}).get(str(self.headers.get("X-HA-User")))
                 mapped_ = [mapped_] if isinstance(mapped_, str) else (mapped_ or [])
                 by_ = next((x for x in mapped_ if x in insp), by_)
-            if by_ not in insp:
+            relay_ = self.client_address[0] in ("127.0.0.1", "::1") and bool(self.headers.get("X-HA-User"))
+            if by_ not in insp and relay_ and not by_:
+                by_ = "ha_panel"   # a shared HA screen (Ben asked for the Sun Room phone); ha_user says which one
+            elif by_ not in insp:
                 return self.send(400, {"error": "grown-ups only"})
             latest_ = mail_scan_state(read_events())["delivery"]
             row_ = {"type": "no_scan_mail", "chore": (HOUSE.get("mail_delivery") or {}).get("chore", "mail"),

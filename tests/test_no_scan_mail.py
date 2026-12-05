@@ -45,6 +45,26 @@ class NoScanMailTest(unittest.TestCase):
         self.assertEqual(code, 200)
         row = self.app.s.read_events()[-1]
         self.assertEqual((row["by"], row["ha_user"]), ("jordan", "ha-user-1"))
+        code, _ = self.app.post("/api/no_scan_mail", {}, headers={"X-HA-User": "shared-panel"})   # Sun Room phone
+        self.assertEqual(code, 200)
+        row = self.app.s.read_events()[-1]
+        self.assertEqual((row["by"], row["ha_user"]), ("ha_panel", "shared-panel"))
+        self.assertEqual(self.app.post("/api/no_scan_mail", {"by": "kid1"},
+                                       headers={"X-HA-User": "shared-panel"})[0], 400)   # no claiming a name
+
+    def test_mail_scan_is_a_top_level_attribute_of_the_state_sensor(self):
+        """ha-ui 20649: the Sun Room phone's button card reads top-level attributes only."""
+        latest = self.deliver("a", 1000.0)
+        sent, old_post = [], self.app.s.ha_post_state
+        self.app.s.ha_post_state = lambda entity, value, attrs, tok: sent.append((entity, attrs))
+        try:
+            self.app.s.GUARD.pop("state_sig", None)
+            self.app.orig["push_state_sensor"](self.app.s.derive())
+        finally:
+            self.app.s.ha_post_state = old_post
+        manifest = next(attrs for entity, attrs in reversed(sent) if entity == "sensor.chore_state")
+        self.assertEqual(manifest["mail_scan"]["delivery"]["ref"], latest["id"])
+        self.assertFalse(manifest["mail_scan"]["answered"])
 
 
 if __name__ == "__main__":
