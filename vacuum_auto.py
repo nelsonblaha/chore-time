@@ -2059,6 +2059,20 @@ class Pilot:
             segs = ((OCC.get("seal") or {}).get(room) or {}).get("segments") or []
             (occupied if (tracked.get(room) or {}).get("state") == "occupied" else uncertain).update(segs)
         hold = getattr(self, "operator_hold", None)
+        # Floor presence holds the autopilot and Clean when vacant, though not a Clean now: a "timing" reason.
+        # Read-only: quiet_for()/occ_quiet() move the autopilot's vacancy clock, so the panel reads the latch.
+        if OCC:
+            who = self.occ_presence()[0]
+            latched = self.D.get("occ_quiet_since")
+            quiet = 0 if who else (max(0, time.time() - latched) if latched else None)
+            who = who or "presence tracker"
+        else:
+            quiet, who = self.quiet_for()                        # the sensor path keeps no clock of its own
+        presence = None
+        if quiet is None or quiet < START_QUIET_S:
+            presence = ("%s is not known to be empty (%s)" % (FLOOR, who or "no evidence") if quiet is None else
+                        "someone is on %s (%s)" % (FLOOR, who or "presence") if quiet <= 0 else
+                        "%s quiet %d of %d min" % (FLOOR, quiet // 60, START_QUIET_S // 60))
         for seg, d in out.items():
             reasons = []
             if hold:
@@ -2080,9 +2094,11 @@ class Pilot:
             if d.get("block_kind") == "transit":
                 reasons.append({"kind": "transit", "text": d.get("why") or "the way in is blocked"})
             if d.get("vacancy_hold"):
-                reasons.append({"kind": "vacancy", "text": d.get("why")})
+                reasons.append({"kind": "vacancy", "text": d.get("why"), "timing": True})
+            if presence:
+                reasons.append({"kind": "presence", "text": presence, "timing": True})
             d["plan"] = plans.get(seg, "auto")
-            d["access"] = {"ok": not reasons, "reasons": reasons}
+            d["access"] = {"ok": not [r for r in reasons if not r.get("timing")], "reasons": reasons}
 
     def route_barriers(self, status):
         """Rooms the robot must never cross on its way somewhere else: {segment: {"kinds": [...], "spaces": [...]}}.

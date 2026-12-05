@@ -925,10 +925,12 @@ class Upstairs(unittest.TestCase):
         self.occ({})
         self.p.publish({}, "docked", None)
         access = self.posts[-1][2]["segments"]["Study"]["access"]
-        self.assertEqual((access["ok"], [r["kind"] for r in access["reasons"]]), (False, ["closed"]))
+        self.assertEqual((access["ok"], [r["kind"] for r in access["reasons"] if not r.get("timing")]),
+                         (False, ["closed"]))
         self.occ({"study": "uncertain"})
         self.p.publish({}, "docked", None)
-        texts = {r["kind"]: r["text"] for r in self.posts[-1][2]["segments"]["Study"]["access"]["reasons"]}
+        texts = {r["kind"]: r["text"] for r in self.posts[-1][2]["segments"]["Study"]["access"]["reasons"]
+                 if not r.get("timing")}
         self.assertEqual(texts, {"occupied": "someone may be in the room", "closed": "its doors are closed"})
         self.occ({"study": "occupied"})
         self.p.publish({}, "docked", None)
@@ -965,13 +967,30 @@ class Upstairs(unittest.TestCase):
         self.p.publish({"operator_hold": True, "why": "held by hand"}, "docked", None)
         access = self.posts[-1][2]["segments"]["Bedroom"]["access"]
         self.assertFalse(access["ok"])
-        kinds = {r["kind"]: r for r in access["reasons"]}
+        kinds = {r["kind"]: r for r in access["reasons"] if not r.get("timing")}
         self.assertEqual(set(kinds), {"operator_hold", "guest"})
         self.assertEqual(kinds["guest"]["entity"], "input_boolean.bedroom_guest")
         self.p.operator_hold = None
         self.S("input_boolean.bedroom_guest", "off")
         self.p.publish({}, "docked", None)
-        self.assertEqual(self.posts[-1][2]["segments"]["Bath"]["access"], {"ok": True, "reasons": []})
+        access = self.posts[-1][2]["segments"]["Bath"]["access"]
+        self.assertTrue(access["ok"])
+        self.assertTrue(all(r.get("timing") for r in access["reasons"]))
+
+    def test_access_shows_floor_presence_as_timing_without_closing_the_room(self):
+        """HA 19947: the panel derives nothing, so what holds the autopilot is named too, marked as timing:
+        it delays the autopilot and Clean when vacant but does not stop a Clean now."""
+        self.occ({"hall": "occupied"})
+        self.p.publish({}, "docked", None)
+        access = self.posts[-1][2]["segments"]["Bath"]["access"]
+        self.assertTrue(access["ok"])
+        self.assertEqual([(r["kind"], r["timing"]) for r in access["reasons"]], [("presence", True)])
+        self.assertTrue(access["reasons"][0]["text"].startswith("someone is on upstairs"))
+        self.occ({}, fresh=False)                                       # tracker unavailable: named, fails closed
+        self.p.publish({}, "docked", None)
+        reasons = self.posts[-1][2]["segments"]["Bath"]["access"]["reasons"]
+        self.assertEqual([r["kind"] for r in reasons], ["presence"])
+        self.assertIn("tracker unavailable", reasons[0]["text"])
 
     def test_map_now_off_removes_only_selected_queued_rooms(self):
         self.button("map_vacant_on", ["Bath"], "keep-vacant")
