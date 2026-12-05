@@ -173,7 +173,7 @@ def run(g, camera, config):
                         with Image.open(io.BytesIO(data)) as image:
                             point = view.locate(image)
                     else:
-                        xy = robot_position(g,tok,vacuum,timeout=3)
+                        xy = robot_position(g,tok,vacuum,timeout=3,max_age=3)
                         paired = xy if time.time()-started < 4 else None
                         # A calibration frame has the same strict second permission check as a verified sighting.
                         still_allowed = eye.capture_allowed(camera, purpose='robot_position')[0]
@@ -191,7 +191,7 @@ def run(g, camera, config):
                 captured = time.time()
             matched = view is not None and motion.observe(captured,point)
             if matched and (last_seen is None or captured-last_seen['at'] >= 6):
-                xy = robot_position(g,tok,vacuum,timeout=3)
+                xy = robot_position(g,tok,vacuum,timeout=3,max_age=3)
                 paired = xy if time.time()-started < 4 else None
                 # Recheck after coordinate retrieval. Occupancy or privacy changes discard the sample.
                 if eye.capture_allowed(camera, purpose='robot_position')[0] and \
