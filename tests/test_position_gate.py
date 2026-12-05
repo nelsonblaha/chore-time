@@ -90,6 +90,19 @@ class Callers(unittest.TestCase):
             self.loc.teach(1030.0)
         self.assertEqual(q, [])                                         # expired after 20 s
 
+    def test_a_shared_fix_from_before_the_robot_stopped_is_no_position_yet(self):
+        # ha-5 21844: a cached fix taken while it was still cleaning must not count as a current observation
+        locator.position_result("vacuum.a", (7, 8), now=1000.0)
+        self.loc.last, self.loc.classify = {}, lambda vac, x, y: ("Kitchen", {})
+        self.loc.position = lambda vac, max_age=None: (7, 8)
+        out = self.loc.locate("vacuum.a", {}, "idle", 1010.0, None, 1020.0)
+        self.assertEqual(out["why"], "no position yet")
+        self.assertEqual(self.loc.fix["vacuum.a"]["at"], 1000.0)
+        locator.position_result("vacuum.a", (7, 9), now=1040.0)
+        self.loc.position = lambda vac, max_age=None: (7, 9)
+        out = self.loc.locate("vacuum.a", {}, "idle", 1010.0, None, 1040.0)
+        self.assertNotEqual(out["why"], "no position yet")
+
 
 if __name__ == "__main__":
     unittest.main()
