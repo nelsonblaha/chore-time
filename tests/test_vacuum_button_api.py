@@ -154,6 +154,18 @@ class VacuumButtonApiTest(unittest.TestCase):
         row = self.app.s.derive()["tidy_spaces"]["left"]
         self.assertEqual((row["tidiness"], row["tidiness_rank"]), ("adult_inspected", 2))
 
+    def test_mark_ready_on_a_tidy_tile_refuses_instead_of_a_false_ok(self):
+        """ha-3 via ha-ui 20152: Vacuumable on a Tidy tile cannot lower it, so the reply says so."""
+        fixture = self.room_planner("upstairs")
+        fixture.p.g.update(derive=self.app.s.derive, HOUSE=self.app.s.HOUSE)
+        self.assertEqual(self.app.post("/api/space_tidy", {"space": "left", "tidy": True, "by": "jordan"})[0], 200)
+        events = self.app.s.read_events()
+        body = {"floor": "upstairs", "gesture": "mark_ready", "rooms": ["Bath"], "request_id": "r1", "map_room": "left"}
+        code, result = self.post(body, self.token)
+        self.assertEqual((code, result["action"]), (400, "already_tidy"))
+        self.assertIn("Choose Messy first", result["why"])
+        self.assertEqual(self.app.s.read_events(), events)
+
     def test_named_physical_source_certifies_extra_spaces_in_the_same_receipt(self):
         fixture = self.room_planner("downstairs")
         spaces = self.app.s.HOUSE["tidy_spaces"]

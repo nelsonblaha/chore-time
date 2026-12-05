@@ -947,6 +947,7 @@ class Upstairs(unittest.TestCase):
 
     def test_mark_ready_records_a_receipt_and_moves_nothing(self):
         """The tidiness slider's middle stop: ready for the robot, without a request and without a robot command."""
+        self.tidy["bath"] = {"state": "untidy"}                    # Messy; a Tidy tile is refused (test_vacuum_button_api)
         calls = len(self.calls)
         self.assertFalse(self.button("mark_ready", ["Bath"], "ready-no-tile")["ok"])   # needs the floorplan room
         body = {"gesture": "mark_ready", "rooms": ["Bath"], "map_room": "bath", "request_id": "ready-bath"}

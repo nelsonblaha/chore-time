@@ -1194,6 +1194,13 @@ class Pilot:
         this receipt) and changes no request: the room keeps its plan, and no robot command is sent."""
         if body.get("map_room") is None:
             return {"ok": False, "rooms": [], "why": "marking a room ready requires the selected floorplan room"}
+        tile = body["map_room"]
+        rows = self.g["derive"]().get("tidy_spaces") or {}
+        spaces = [sp["id"] for sp in self.g["HOUSE"].get("tidy_spaces") or [] if tile in (sp.get("map_rooms") or [sp["id"]])]
+        if spaces and all(room_tidiness(rows.get(x) or {}) == "adult_inspected" for x in spaces):
+            # vacuum_ready never demotes an adult inspection (the server keeps Tidy), so say so instead of a false OK
+            return {"ok": False, "action": "already_tidy", "rooms": rooms,
+                    "why": "Already Tidy; Vacuumable never lowers an adult inspection. Choose Messy first."}
         result = {"ok": True, "action": "marked_ready", "rooms": rooms,
                   "why": "Marked Vacuumable: " + ", ".join(rooms)}
         self._remember_button_result(request_id, result, now, physical_clean=body)
