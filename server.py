@@ -2461,6 +2461,29 @@ def home_of(c):
     return hh[0]["id"] if hh else None
 
 
+RECEIPT_REWARDS = ("show", "movie", "games")   # the TV-unlocking rewards a receipt can stand in for
+RECEIPT_SHOW_S = 2 * 3600
+
+
+def receipt_house(c, kid):
+    """Ben 12-05: at a house whose TVs this app cannot unlock (households[].receipts, e.g. Mae's), a TV reward is
+    still bought, and the kid gets a receipt to show the grown-up there instead of a refusal. -> that household id."""
+    hh = kid_where(c, kid)
+    return hh if any(h.get("id") == hh and h.get("receipts") for h in c.get("households") or []) else None
+
+
+def receipts_state(evs, now=None):
+    """Each kid's receipts from the last two hours, newest first: what the kid page shows an adult."""
+    now = time.time() if now is None else now
+    out = {}
+    for e in evs:
+        if e.get("type") == "spend" and e.get("receipt") and now - float(e.get("ts") or 0) < RECEIPT_SHOW_S:
+            out.setdefault(e["kid"], []).insert(0, {"id": e.get("id"), "ts": e.get("ts"), "reward": e.get("reward"),
+                                                    "name": e.get("reward_name"), "icon": e.get("reward_icon"),
+                                                    "cost": e.get("cost"), **e["receipt"]})
+    return out
+
+
 def kid_where(c, kid):
     """Which household a kid is at now: kids[].where = {"entity", "on": household, "off": household} (Home Assistant),
     refreshed by watch_kid_where. A recent login on a household-labelled display
@@ -3660,7 +3683,7 @@ def derive():
             "pin_epoch": pin_epoch,
             "lead_adult": LEAD_ADULT if "LEAD_ADULT" in globals() else None, "kid_open": kid_open, "whatsnew": news[-1] if news else None, "whatsnew_all": news[-8:],
             "chore_mode": GUARD.get("mode") if "GUARD" in globals() else None, "toys": toys, "reward_ready": reward_ready,
-            "timers": timed_rewards(raw_evs), "screen_break": screen_break, "bedtime": bedtime_state(c, evs), "mail_scan": mail_scan_state(evs), "refundable": refundable,
+            "timers": timed_rewards(raw_evs), "screen_break": screen_break, "bedtime": bedtime_state(c, evs), "mail_scan": mail_scan_state(evs), "receipts": receipts_state(evs), "refundable": refundable,
             "wind_down": wind_down_state(c), "evening_routine_window": evening_routine_window(c),
             "config": live_cfg(c, cf_board(c, evs, reports, board), assisted), "balance": bal, "earned": earned, "goals": goals, "goal_since": goal_since, "favorite": favorite, "active": active, "paused": paused,
             "paused_all": paused_all, "projects": [stepped_jobs.public_project(p) for p in projects_],
@@ -3756,7 +3779,7 @@ def room_log(state):
     return res
 
 
-DEMO_DROP = ("households", "kid_where", "present_kids", "envelope", "kid_notes", "requests", "calendar", "packing_game", "packing_up_next", "departure_display", "departure_house_tasks", "music_block", "spotify_exempt_rooms", "reward_block", "room_choices", "hub_placement_review",
+DEMO_DROP = ("households", "receipts", "kid_where", "present_kids", "envelope", "kid_notes", "requests", "calendar", "packing_game", "packing_up_next", "departure_display", "departure_house_tasks", "music_block", "spotify_exempt_rooms", "reward_block", "room_choices", "hub_placement_review",
              "projects", "project_contexts", "paused_all",
              "adult_first", "assist_requests", "adult_busy", "adult_busy_until", "shower", "last_result", "inspect_photos", "inspect_media")
 DEMO_FREE_TEXT = ("note", "note_by", "rest_note", "feedback", "leftover_note", "ask", "reason", "label", "present",
@@ -3961,7 +3984,7 @@ def push_state_sensor(state=None, last_result=None):
              "music_block": state.get("music_block"),
              "spotify_volume_cap": state.get("spotify_volume_cap", 100),
              "spotify_exempt_rooms": state.get("spotify_exempt_rooms", []),
-             "mail_scan": state.get("mail_scan"),
+             "mail_scan": state.get("mail_scan"), "receipts": state.get("receipts") or {},
              "calendar": state.get("calendar"), "packing_game": state.get("packing_game"),
              "packing_up_next": state.get("packing_up_next"), "departure_display": state.get("departure_display"),
              "departure_house_tasks": state.get("departure_house_tasks"),
@@ -6155,7 +6178,8 @@ class H(BaseHTTPRequestHandler):
             after_change()
             ilog({"src": "api", "ip": display_ip_, "path": p, "event": ev})
             return self.send(200, {"ok": True, "state": derive()})
-        if p == "/api/spend" and b.get("kid") and b.get("reward") in rewards and not is_here(rewards[b["reward"]], c, b["kid"]):
+        if p == "/api/spend" and b.get("kid") and b.get("reward") in rewards and not is_here(rewards[b["reward"]], c, b["kid"]) \
+                and not (b["reward"] in RECEIPT_REWARDS and receipt_house(c, b["kid"]) and not b.get("with")):
             return self.send(409, {"error": "that reward is at the other house"})
         if p in ("/api/spend", "/api/reward_consent_request") and b.get("kid") in kids and b.get("reward") in rewards:
             reward_block_ = reward_block_state(fresh=True)
@@ -6668,7 +6692,12 @@ class H(BaseHTTPRequestHandler):
                 consent_["used"] = True
                 save_adult_requests()
             tvx = {}
-            run_ = rewards[b["reward"]].get("ha_run")
+            receipt_ = None
+            if b["reward"] in RECEIPT_REWARDS and receipt_house(c, b["kid"]) and not with_:
+                # No TV here to unlock: points only, and a receipt for the grown-up (Ben 12-05, Mae's house)
+                receipt_ = {"house": receipt_house(c, b["kid"]),
+                            "code": "".join("ACDEFHJKMNPRTWXY"[int(ch, 16)] for ch in uuid.uuid4().hex[:4])}
+            run_ = None if receipt_ else rewards[b["reward"]].get("ha_run")
             if run_:
                 # A reward that runs a timed Home Assistant script (a lights show). One paid start per run: a tap
                 # while it is already on, a retry, or a run somebody else started costs nothing and changes nothing.
@@ -6694,14 +6723,14 @@ class H(BaseHTTPRequestHandler):
                     GUARD.setdefault("ha_runs", {})[b["reward"]] = live_
                     tvx = {"ha_run": True, "ha_until": live_["until"] or
                            time.time() + max(1, int(run_.get("minutes") or 5)) * 60}
-            setup_tv_ = rewards[b["reward"]].get("setup_tv")
+            setup_tv_ = None if receipt_ else rewards[b["reward"]].get("setup_tv")
             if setup_tv_ in TVS:
                 setup_min_ = max(1, min(60, int(rewards[b["reward"]].get("setup_tv_minutes") or 15)))
                 # The countdown describes how long the display and TV stay
                 # available; the grown-up handles the actual VR-time call.
                 tvx = {"tv": setup_tv_, "until": time.time() + setup_min_ * 60,
                        "display_minutes": setup_min_}
-            if b["reward"] in UNLOCKS and (b.get("tv") in TVS or b.get("tv") == "*"):
+            if not receipt_ and b["reward"] in UNLOCKS and (b.get("tv") in TVS or b.get("tv") == "*"):
                 tm = rewards[b["reward"]].get("tv_minutes") or UNLOCKS[b["reward"]][0]
                 tvx = {"tv": b["tv"], "until": time.time() + tm * 60, "minutes": tm}
             selected_tv_ = tvx.get("tv") or b.get("tv")
@@ -6710,6 +6739,7 @@ class H(BaseHTTPRequestHandler):
             grp = {"group": uuid.uuid4().hex[:12], "together": participants_,
                    **({"game_mode": game_mode_, "game_player": game_player_ or None} if game_mode_ else {})} if with_ else {}
             ev = append({"type": "spend", "kid": b["kid"], "reward": b["reward"], "cost": costs_[b["kid"]], **tvx, **grp,
+                         **({"receipt": receipt_} if receipt_ else {}),
                          "reward_name": rewards[b["reward"]]["name"],
                          "reward_icon": rewards[b["reward"]]["icon"]})
             for wk in with_:

@@ -4983,6 +4983,53 @@ def two_houses():
     return c
 
 
+def receipt_houses():
+    c = two_houses()
+    c["households"][1]["receipts"] = True     # Mom's TVs are not this app's: a TV reward there is a receipt
+    return c
+
+
+class HouseReceipts(Case):
+    """Ben 12-05: Luna spent 10 points on two episodes at Mae's and nothing could record it. At a house whose TVs the
+    app can't unlock, a TV reward is bought anyway and the kid gets a receipt to show the grown-up there."""
+    config = receipt_houses()
+
+    def setUp(self):
+        super().setUp()
+        self.app.post("/api/adjust", {"kid": "zoe", "points": 20, "by": "jordan", "reason": "start"})
+
+    def at(self, house):
+        self.s.GUARD["kid_where"] = {"zoe": house}
+
+    def test_a_tv_reward_at_a_receipt_house_is_points_and_a_receipt(self):
+        self.at("mom")
+        before = self.app.state()["balance"]["zoe"]
+        code, r = self.app.post("/api/spend", {"kid": "zoe", "reward": "show", "tv": "*"})
+        self.assertEqual(code, 200, r)
+        st = r["state"]
+        self.assertEqual(st["balance"]["zoe"], before - 5)
+        rc = st["receipts"]["zoe"][0]
+        self.assertEqual((rc["reward"], rc["cost"], rc["house"], len(rc["code"])), ("show", 5, "mom", 4))
+        spend = [e for e in self.s.read_events() if e.get("type") == "spend"][-1]
+        self.assertNotIn("tv", spend)                      # no TV of Dad's is unlocked from Mom's
+        self.assertNotIn("until", spend)
+
+    def test_dads_house_is_unchanged_and_other_rewards_still_belong_to_their_house(self):
+        self.at("dad")
+        code, r = self.app.post("/api/spend", {"kid": "zoe", "reward": "show", "tv": "*"})
+        self.assertEqual(code, 200, r)
+        self.assertEqual(r["state"]["receipts"], {})
+        self.at("dad")
+        self.assertEqual(self.app.post("/api/spend", {"kid": "zoe", "reward": "mom_movie"})[0], 409)
+
+    def test_the_receipt_is_not_in_the_public_demo_but_reaches_home_assistant(self):
+        self.assertIn("receipts", self.s.DEMO_DROP)
+        self.at("mom")
+        self.app.post("/api/spend", {"kid": "zoe", "reward": "show"})
+        src = (Path(self.s.__file__)).read_text()
+        self.assertIn('"receipts": state.get("receipts") or {}', src)   # Luna's page in HA reads sensor.chore_state
+
+
 class TwoHouseholds(Case):
     """A child who lives in two homes: her board follows where she is; one star balance across both."""
     config = two_houses()

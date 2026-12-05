@@ -273,6 +273,7 @@ html.locked #exit,html.locked #home,html.locked #bedadult,html.locked #adult{dis
   <div class="goalrow" style="display:none"><div class="barwrap"><div class="bar"><div class="fill" id="fill"></div><div class="pend" id="pend"></div></div></div>
     <div class="goalbtn" id="goalbtn"></div></div>
   <div class="barlbl" id="barlbl" style="display:none"></div>
+  <div class="mustban" id="receiptban" style="display:none"></div>
   <div class="mustban" id="mustban"></div>
   <div class="mustban" id="packban"></div>
   <div id="projectbox"></div>
@@ -484,7 +485,9 @@ function notes(t){ // a grown-up's multi-line note -> one bullet per line (kids 
 function stars(n){if(n==null)return E("2753");if(n>5)return '<span style="font-size:22px;font-weight:900;letter-spacing:0">'+n+'</span> '+E("2b50");var s="";for(var i=0;i<n;i++)s+=E("2b50");return s}
 function inTeam(h,k){return h.kid===k||(h.team||[]).indexOf(k)>=0}
 function reports(k){return S.history.filter(function(h){return h.type==="report"&&inTeam(h,k)})}
-function here(x,k){var H=S.households||[];if(!H.length)return true;var hh=x.household||H[0].id;return hh==="any"||hh===(S.kid_where||{})[k||kid]}   // two-household families
+function here(x,k){var H=S.households||[];if(!H.length)return true;var hh=x.household||H[0].id,w=(S.kid_where||{})[k||kid];
+  if(hh!=="any"&&hh!==w&&x.cost!==undefined&&["show","movie","games"].indexOf(x.id)>=0&&H.some(function(h){return h.id===w&&h.receipts}))return true;   // a receipt house: TV rewards become receipts
+  return hh==="any"||hh===w}   // two-household families
 function houseName(k){var H=S.households||[],w=(S.kid_where||{})[k||kid],h=H.find(function(x){return x.id===w});return h&&H.length>1&&w!==H[0].id?h.name:""}
 function goal(){return Math.max.apply(null,S.config.rewards.filter(function(r){return here(r)}).map(function(r){return r.cost}).concat([1]))}
 
@@ -696,6 +699,9 @@ function renderKid(){
   $("barlbl").innerHTML=(p?E("1f50d")+" +"+p+" waiting for inspection &nbsp; ":"")+(b<gc?(gc-b)+" more "+E("2b50")+" to "+E(G.r.icon)+" "+G.r.name:E("1f389")+" You have enough for "+E(G.r.icon)+" "+G.r.name+"! "+E("1f389"));
   renderKidMenu();
   renderProjects();
+  // Ben 12-05: at a house whose TVs this app can't unlock (Mae's), a TV reward is a receipt the kid shows the grown-up
+  var RC=((S.receipts||{})[kid]||[])[0];$("receiptban").style.display=RC?"block":"none";
+  $("receiptban").innerHTML=RC?'<div style="font-size:.8em;opacity:.8">Show this to an adult:</div>'+E(RC.icon||"1f4fa")+' '+safeText(k.name)+' bought <b>'+safeText(RC.name||RC.reward)+'</b> for '+RC.cost+' '+E("2b50")+' at '+new Date(RC.ts*1000).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})+' &middot; code <b style="letter-spacing:.15em">'+safeText(RC.code)+'</b>':"";
   var MF=((S.must_do_first||{})[kid])||{},RFIRST=((S.chores_first||{})[kid])||{},PREQ=packRequired(kid),PCREQ=packChoresRequired(kid);$("mustban").style.display=MF.rewards?"block":"none";$("mustban").innerHTML=MF.rewards?E("1f4da")+' '+safeText(MF.name)+' first! '+(MF.on?'Other chores come back at '+hm12(MF.until)+'. ':'')+'Rewards come back when it is done.':"";
   $("packban").style.display=PREQ||PCREQ?"block":"none";$("packban").innerHTML=PREQ||PCREQ?E("1f9f3")+' Pack for the train first. Must-do jobs, getting dressed, and brushing teeth stay open. Tap here.':"";$("packban").onclick=PREQ||PCREQ?packOpen:null;
   var A=(S.active||{})[kid];
