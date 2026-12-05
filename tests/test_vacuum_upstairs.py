@@ -907,6 +907,42 @@ class Upstairs(unittest.TestCase):
         self.p.publish({}, "docked", None)
         self.assertEqual(self.posts[-1][2]["segments"]["Bath"]["plan"], "auto")
 
+    def test_back_to_autopilot_says_when_a_whole_floor_clean_now_keeps_the_room(self):
+        """Review 19941: a queued whole-floor Clean now cannot be split, so the reply must not claim success."""
+        self.p.D["manual_queue"] = [{"id": "floor", "rooms": [], "whole_floor": True, "gesture": "long"}]
+        result = self.button("map_auto", ["Bath"], "auto-floor")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["whole_floor_unchanged"], ["Bath"])
+        self.assertIn("whole-floor Clean now", result["why"])
+        self.assertTrue(result["why"].startswith("Not fully back"))
+        self.p.publish({}, "docked", None)
+        self.assertEqual(self.posts[-1][2]["segments"]["Bath"]["plan"], "now")
+
+    def test_access_names_closed_doors_and_an_uncertain_sealed_room(self):
+        """Review 19941: closed entrances hold even Clean now, so the panel must not say the robot can go in."""
+        self.S("binary_sensor.study_hall_door", "off")
+        self.S("binary_sensor.study_bath_door", "off")
+        self.occ({})
+        self.p.publish({}, "docked", None)
+        access = self.posts[-1][2]["segments"]["Study"]["access"]
+        self.assertEqual((access["ok"], [r["kind"] for r in access["reasons"]]), (False, ["closed"]))
+        self.occ({"study": "uncertain"})
+        self.p.publish({}, "docked", None)
+        texts = {r["kind"]: r["text"] for r in self.posts[-1][2]["segments"]["Study"]["access"]["reasons"]}
+        self.assertEqual(texts, {"occupied": "someone may be in the room", "closed": "its doors are closed"})
+        self.occ({"study": "occupied"})
+        self.p.publish({}, "docked", None)
+        texts = {r["kind"]: r["text"] for r in self.posts[-1][2]["segments"]["Study"]["access"]["reasons"]}
+        self.assertEqual(texts["occupied"], "someone is in the room")
+
+    def test_operator_hold_refuses_back_to_autopilot_before_any_change(self):
+        self.button("map_vacant_on", ["Bath"], "vacant-bath")
+        before = dict(self.p.room_requests())
+        self.p.operator_hold = "held by hand"
+        self.assertFalse(self.button("map_auto", ["Bath"], "auto-held")["ok"])
+        self.assertEqual(dict(self.p.room_requests()), before)
+        self.assertNotIn("auto-held", self.p.D["manual_seen"])
+
     def test_mark_ready_records_a_receipt_and_moves_nothing(self):
         """The tidiness slider's middle stop: ready for the robot, without a request and without a robot command."""
         calls = len(self.calls)

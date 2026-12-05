@@ -1168,13 +1168,21 @@ class Pilot:
         cleared = self._map_now_off(rooms, request_id + ":now", now)
         vacated = self._map_vacancy_set("map_vacant_off", rooms, request_id + ":vacant", now, {})
         changed = sorted(set(cleared.get("changed") or []) | set(vacated.get("changed") or []))
-        why = ("Back to the autopilot for " + ", ".join(rooms)) + (
-            "; withdrew requests for " + ", ".join(changed) if changed else "; nothing was requested")
+        whole = sorted(cleared.get("whole_floor_unchanged") or [])
+        failed = [part.get("why") for part in (cleared, vacated) if not part.get("ok")]
+        ok = not failed and not whole
+        why = ("Back to the autopilot for " if ok else "Not fully back to the autopilot for ") + ", ".join(rooms)
+        why += ("; withdrew requests for " + ", ".join(changed)) if changed else (
+            "; nothing was requested" if ok else "")
+        if whole:
+            why += ("; %s stays in the queued whole-floor Clean now, which can only be cancelled for the whole floor"
+                    % ", ".join(whole))
+        for reason in failed:
+            why += "; " + str(reason)
         if cleared.get("active_finishing") or vacated.get("active_finishing"):
             why += "; a room already being cleaned finishes its current pass"
-        result = {"ok": cleared.get("ok") and vacated.get("ok"), "action": "map_auto", "rooms": rooms,
-                  "changed": changed, "why": why,
-                  "whole_floor_unchanged": cleared.get("whole_floor_unchanged") or []}
+        result = {"ok": ok, "action": "map_auto", "rooms": rooms, "changed": changed, "why": why,
+                  "whole_floor_unchanged": whole}
         self._remember_button_result(request_id, result, now)
         self.log("map_back_to_autopilot", request_id=request_id, rooms=rooms, changed=changed)
         self.save()
@@ -2043,7 +2051,13 @@ class Pilot:
         """Per room, for the floorplan's Clean panel (Ben 12-04): the explicit plan, and every reason the robot
         cannot go in now, each with the one control that fixes it where there is one. Read-only; decides nothing."""
         plans = self.room_plans()
-        sealed = self.sealed_segments() if OCC else set()
+        closed = self.closed_segments() if OCC else set()
+        sealed_rooms = self.occ_presence()[1] if OCC else set()
+        tracked = ((self.get(OCC["sensor"]).get("attributes") or {}).get("rooms") or {}) if OCC else {}
+        occupied, uncertain = set(), set()
+        for room in sealed_rooms:
+            segs = ((OCC.get("seal") or {}).get(room) or {}).get("segments") or []
+            (occupied if (tracked.get(room) or {}).get("state") == "occupied" else uncertain).update(segs)
         hold = getattr(self, "operator_hold", None)
         for seg, d in out.items():
             reasons = []
@@ -2057,8 +2071,12 @@ class Pilot:
                 reasons.append({"kind": "sleep", "text": "sleep protection", "entity": SLEEP_PROTECTION[seg]})
             if d.get("block_kind") == "chore":
                 reasons.append({"kind": "chore", "text": "a kid's job here is in progress or waiting for a check"})
-            if seg in sealed:
+            if seg in occupied:
                 reasons.append({"kind": "occupied", "text": "someone is in the room"})
+            elif seg in uncertain:
+                reasons.append({"kind": "occupied", "text": "someone may be in the room"})
+            if seg in closed:
+                reasons.append({"kind": "closed", "text": "its doors are closed"})
             if d.get("block_kind") == "transit":
                 reasons.append({"kind": "transit", "text": d.get("why") or "the way in is blocked"})
             if d.get("vacancy_hold"):
