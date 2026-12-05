@@ -235,6 +235,7 @@ RETRY_S = 30 * 60
 FAILED_START_S = 60          # a run whose robot cleaned for less than this gave up: a failed start, not "done"
 BACKOFF_S = (2 * 3600, 4 * 3600, 8 * 3600, 24 * 3600)   # after 1, 2, 3, 4+ failed starts in a row
 BETWEEN_QUIET_S = 5 * 60     # the next group of rooms needs 5 quiet minutes, not the 20 s a paused room needs to resume
+STRANDED_S = 30 * 60          # a run whose robot sits off its dock (stopped, faulted or offline) this long is over
 MAX_RUN_S = 3 * 3600         # a run older than this never launches another group (a stuck robot freed hours later goes home)
 HANDS_OFF = ("mapping",)     # robot statuses during which the autopilot sends nothing at all
 LEFTOVER_S = 10 * 60         # docked this long, charged, yet still "cleaning": the robot left its task unfinished
@@ -3460,6 +3461,26 @@ class Pilot:
                     if not D.get("not_home_logged"):
                         D["not_home_logged"] = True
                         self.log("not_home", minutes=int(late // 60), robot=vs, believed=believed)
+        # 12-05: the robot stopped off its dock at 09:17 and went offline at 12:50; the run waited for a dock that
+        # never came and refused Ben's summon for 3.5 hours. A run, a trip home or a cancel whose robot is stopped,
+        # faulted or unreachable off its dock for STRANDED_S ends here, its rooms kept as incomplete. No robot command.
+        if D.get("phase") in ("running", "docking", "cancelled"):
+            # A robot that reported a fault (a jammed brush) keeps its run open until a person clears it and it docks:
+            # that stays on the screens as "stopped … after the robot reported error". Only a stopped or unreachable one times out.
+            stranded = D.get("trouble") != "error" and (
+                vs in ("idle", "unavailable", "unknown", None) or (vs == "paused" and D["phase"] == "running"))
+            if stranded:
+                D["stranded_since"] = D.get("stranded_since") or now
+                if now - D["stranded_since"] >= STRANDED_S:
+                    mins = int((now - D.pop("stranded_since")) // 60)
+                    self.log("stranded_end", robot=vs, minutes=mins, phase=D["phase"])
+                    self.finish(D.pop("cancel_reason", None) if D["phase"] == "cancelled" and D.get("cancel_reason") else
+                                "robot %s off its dock for %d min: run ended, rooms kept for later" % (vs or "unknown", mins), now)
+                    info["why"] = "idle: the last run ended because the robot was %s off its dock" % (vs or "unknown")
+            else:
+                D.pop("stranded_since", None)
+        else:
+            D.pop("stranded_since", None)
         if "why" not in info:
             info["why"] = self.doing(D, vs) if ph != "idle" or vs not in ("cleaning", "returning", "paused") else self.by_hand(vs, room)
         info.update(self.robot_now(vs))
