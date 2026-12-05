@@ -1181,6 +1181,18 @@ class Pilot:
         self._publish_button_result(result)
         return result
 
+    def _mark_ready(self, rooms, request_id, now, body):
+        """A grown-up says the room is safe for the robot. Records vacuum_ready (the server writes the event from
+        this receipt) and changes no request: the room keeps its plan, and no robot command is sent."""
+        if body.get("map_room") is None:
+            return {"ok": False, "rooms": [], "why": "marking a room ready requires the selected floorplan room"}
+        result = {"ok": True, "action": "marked_ready", "rooms": rooms,
+                  "why": "Marked vacuum ready: " + ", ".join(rooms)}
+        self._remember_button_result(request_id, result, now, physical_clean=body)
+        self.log("map_marked_ready", request_id=request_id, rooms=rooms)
+        self.save()
+        return result
+
     def _cancel_button_work(self, request_id, now, supplied):
         """Forget committed planner work and make a best-effort dock command, without touching the other floor."""
         D = self.D
@@ -1221,12 +1233,12 @@ class Pilot:
 
     def button_request(self, body):
         """Apply a physical Clean button press (mark for vacancy, clean now, or cancel), idempotently."""
-        if getattr(self, "operator_hold", None):
-            return {"ok": False, "rooms": [], "why": self.operator_hold}
         gesture = str(body.get("gesture") or "")
+        if getattr(self, "operator_hold", None) and gesture != "mark_ready":   # marking tidiness moves no robot
+            return {"ok": False, "rooms": [], "why": self.operator_hold}
         request_id = str(body.get("request_id") or "").strip()[:160]
         supplied = body.get("rooms")
-        map_gestures = ("map_now_on", "map_now_off", "map_vacant_on", "map_vacant_off", "map_auto")
+        map_gestures = ("map_now_on", "map_now_off", "map_vacant_on", "map_vacant_off", "map_auto", "mark_ready")
         if gesture not in ("single", "double", "long", "cancel", "maintenance_probe", "summon") + map_gestures:
             return {"ok": False, "rooms": [], "why": "unknown gesture"}
         if not request_id:
@@ -1239,7 +1251,7 @@ class Pilot:
             return {"ok": False, "rooms": [], "why": "unknown room: " + unknown[0]}
         tile = body.get("map_room")
         if tile is not None:
-            if (gesture not in ("map_vacant_on", "map_now_on") or not isinstance(tile, str) or not supplied or
+            if (gesture not in ("map_vacant_on", "map_now_on", "mark_ready") or not isinstance(tile, str) or not supplied or
                     any(tile not in self.confirmed_map_rooms({}, [seg]) for seg in supplied)):
                 return {"ok": False, "rooms": [], "why": "room does not belong to the selected vacuum segments"}
         D = self.D
@@ -1273,6 +1285,8 @@ class Pilot:
         if gesture in map_gestures:
             if gesture == "map_auto":
                 return self._map_auto(supplied, request_id, now)
+            if gesture == "mark_ready":
+                return self._mark_ready(supplied, request_id, now, body)
             if gesture.startswith("map_vacant_"):
                 return self._map_vacancy_set(gesture, supplied, request_id, now, body)
             if gesture == "map_now_on":

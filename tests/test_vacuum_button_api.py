@@ -103,6 +103,21 @@ class VacuumButtonApiTest(unittest.TestCase):
                                    self.token)[0], 200)
         self.assertEqual(self.app.s.read_events(), now_events)
 
+    def test_mark_ready_confirms_the_tile_without_a_request_even_under_a_hold(self):
+        """The room panel's tidiness slider, middle stop (Ben 12-04): vacuum ready, no request, no robot."""
+        fixture = self.room_planner("downstairs")
+        fixture.p.operator_hold = "held by hand"
+        body = {"floor": "downstairs", "gesture": "mark_ready", "rooms": ["Bath"],
+                "request_id": "ready-left", "map_room": "left"}
+        for _ in range(2):
+            code, result = self.post(body, self.token)
+            self.assertEqual((code, result["action"]), (200, "marked_ready"))
+        rows = self.app.s.derive()["tidy_spaces"]
+        self.assertEqual((rows["left"]["tidiness"], rows["right"]["tidiness"]), ("vacuum_ready", "vacuum_unsafe"))
+        self.assertEqual([e["spaces"] for e in self.app.s.read_events()], [["left"]])
+        self.assertEqual((fixture.p.room_requests(), fixture.p.D["manual_queue"]), ({}, []))
+        self.assertEqual(self.post(dict(body, gesture="map_vacant_on", request_id="held"), self.token)[0], 400)
+
     def test_each_accepted_physical_selection_confirms_its_segments_once(self):
         fixture = self.room_planner("upstairs")
         body = {"floor": "upstairs", "gesture": "single", "rooms": ["Bath", "Hall"], "request_id": "button"}

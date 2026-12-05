@@ -907,6 +907,22 @@ class Upstairs(unittest.TestCase):
         self.p.publish({}, "docked", None)
         self.assertEqual(self.posts[-1][2]["segments"]["Bath"]["plan"], "auto")
 
+    def test_mark_ready_records_a_receipt_and_moves_nothing(self):
+        """The tidiness slider's middle stop: ready for the robot, without a request and without a robot command."""
+        calls = len(self.calls)
+        self.assertFalse(self.button("mark_ready", ["Bath"], "ready-no-tile")["ok"])   # needs the floorplan room
+        body = {"gesture": "mark_ready", "rooms": ["Bath"], "map_room": "bath", "request_id": "ready-bath"}
+        self.p.operator_hold = "held by hand"                       # a hold stops the robot, not tidiness marks
+        result = self.p.button_request(body)
+        self.assertEqual((result["ok"], result["action"]), (True, "marked_ready"))
+        self.assertEqual(self.p.D["manual_seen"]["ready-bath"]["map_rooms"], ["bath"])
+        self.assertEqual(self.p.button_request(body), result)        # idempotent by request id
+        self.assertFalse(self.button("map_now_on", ["Bath"], "now-held")["ok"])
+        self.p.operator_hold = None
+        self.assertEqual((self.p.D["manual_queue"], set(self.p.room_requests())), ([], set()))
+        robot = [svc for svc, _ in self.calls[calls:] if svc.startswith("vacuum.") or svc.startswith("script.")]
+        self.assertEqual(robot, [])
+
     def test_access_lists_every_reason_with_its_control(self):
         self.S("input_boolean.bedroom_guest", "on")
         self.p.operator_hold = "held by hand"

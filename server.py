@@ -5175,7 +5175,7 @@ class H(BaseHTTPRequestHandler):
             with planner.lock:
                 result = planner.button_request(b)
                 if result.get("ok") and result.get("action") in (
-                        "map_vacant_on", "queued_when_vacant", "map_now_on", "clean_now_queued"):
+                        "map_vacant_on", "queued_when_vacant", "map_now_on", "clean_now_queued", "marked_ready"):
                     request_id = str(b["request_id"]).strip()[:160]
                     receipt = planner.D["manual_seen"][request_id]
                     rooms = (set(receipt["map_rooms"]) if "map_rooms" in receipt
