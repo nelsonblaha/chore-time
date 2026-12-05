@@ -14,7 +14,8 @@ class NoScanMailTest(unittest.TestCase):
                                   "source": "mail_delivery", "source_event": event_id, "delivery_ts": at})
 
     def test_a_press_answers_the_latest_delivery_without_touching_the_chore(self):
-        self.assertEqual(self.app.s.derive()["mail_scan"], {"delivery": None, "no_scan": None, "answered": False})
+        self.assertEqual(self.app.s.derive()["mail_scan"],
+                         {"delivery": None, "no_scan": None, "answered": False, "open": False})
         self.deliver("a", 1000.0)
         latest = self.deliver("b", 2000.0)
         before = self.app.s.derive()
@@ -32,6 +33,23 @@ class NoScanMailTest(unittest.TestCase):
         self.assertEqual(after["board"].get("mail"), before["board"].get("mail"))   # sorting is a separate thing
         self.deliver("c", 3000.0)                                                  # new mail: unanswered again
         self.assertFalse(self.app.s.derive()["mail_scan"]["answered"])
+
+    def test_open_tracks_answered_and_lapses_after_three_days(self):
+        import time
+        row = self.deliver("a", time.time())
+        self.assertTrue(self.app.s.derive()["mail_scan"]["open"])
+        self.app.post("/api/no_scan_mail", {"by": "jordan"})
+        self.assertFalse(self.app.s.derive()["mail_scan"]["open"])
+        self.assertEqual(self.app.post("/api/no_scan_mail", {"by": "jordan"})[0], 200)   # a repeat is harmless
+        self.assertEqual(self.app.s.read_events()[-1]["ref"], row["id"])
+        self.deliver("b", time.time())
+        later = time.time() + 3 * 86400 + 1
+        real = time.time
+        try:
+            time.time = lambda: later
+            self.assertFalse(self.app.s.mail_scan_state(self.app.s.read_events())["open"])
+        finally:
+            time.time = real
 
     def test_an_undone_delivery_is_not_the_one_answered(self):
         kept = self.deliver("a", 1000.0)

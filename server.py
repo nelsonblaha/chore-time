@@ -3047,6 +3047,8 @@ def mail_scan_state(raw_evs):
     if answer:
         out["no_scan"] = {"by": answer.get("by"), "at": answer.get("at") or answer.get("ts"), "ref": answer.get("ref")}
     out["answered"] = bool(delivery and answer and (answer.get("ts") or 0) >= (delivery.get("ts") or 0))
+    # open: the button should show. Computed here so the 3-day lapse itself changes the published state.
+    out["open"] = bool(delivery and not out["answered"] and time.time() - (delivery.get("ts") or 0) < 3 * 86400)
     return out
 
 
