@@ -855,7 +855,7 @@ class Upstairs(unittest.TestCase):
         self.assertEqual(removed["changed"], ["Bath"])
         self.assertEqual(set(self.p.room_requests()), {"Hall"})
         self.assertEqual(self.p.D["manual_queue"][0]["rooms"], ["Bath"])
-        self.assertFalse(self.posts[-1][2]["segments"]["Bath"]["requested"])
+        self.assertFalse(self.p.segment_status()["Bath"]["requested"])
         calls = len(self.calls)
         again = self.button("map_vacant_off", ["Bath"], "map-vacant-off-again")
         self.assertEqual(again["changed"], [])
@@ -893,7 +893,7 @@ class Upstairs(unittest.TestCase):
         self.button("map_vacant_on", ["Bath"], "vacant-bath")
         self.S("input_text.up_requests", '{"Bath": %d, "Hall": %d}' % (self.now[0], self.now[0] - 60))
         self.p.publish({}, "docked", None)
-        rows = self.posts[-1][2]["segments"]
+        rows = self.p.segment_status()
         self.assertEqual((rows["Bath"]["plan"], rows["Hall"]["plan"], rows["Study"]["plan"]), ("now", "vacant", "auto"))
         calls = len(self.calls)
         result = self.button("map_auto", ["Bath"], "auto-bath")
@@ -905,7 +905,7 @@ class Upstairs(unittest.TestCase):
         self.assertEqual(robot, [])                                                  # no robot command
         self.S("input_text.up_requests", '{"Hall": %d}' % (self.now[0] - 60))
         self.p.publish({}, "docked", None)
-        self.assertEqual(self.posts[-1][2]["segments"]["Bath"]["plan"], "auto")
+        self.assertEqual(self.p.segment_status()["Bath"]["plan"], "auto")
 
     def test_back_to_autopilot_says_when_a_whole_floor_clean_now_keeps_the_room(self):
         """Review 19941: a queued whole-floor Clean now cannot be split, so the reply must not claim success."""
@@ -916,7 +916,7 @@ class Upstairs(unittest.TestCase):
         self.assertIn("whole-floor Now", result["why"])
         self.assertTrue(result["why"].startswith("Not fully back"))
         self.p.publish({}, "docked", None)
-        self.assertEqual(self.posts[-1][2]["segments"]["Bath"]["plan"], "now")
+        self.assertEqual(self.p.segment_status()["Bath"]["plan"], "now")
 
     def test_access_names_closed_doors_and_an_uncertain_sealed_room(self):
         """Review 19941: closed entrances hold even Clean now, so the panel must not say the robot can go in."""
@@ -924,17 +924,17 @@ class Upstairs(unittest.TestCase):
         self.S("binary_sensor.study_bath_door", "off")
         self.occ({})
         self.p.publish({}, "docked", None)
-        access = self.posts[-1][2]["segments"]["Study"]["access"]
+        access = self.p.segment_status()["Study"]["access"]
         self.assertEqual((access["ok"], [r["kind"] for r in access["reasons"] if not r.get("timing")]),
                          (False, ["closed"]))
         self.occ({"study": "uncertain"})
         self.p.publish({}, "docked", None)
-        texts = {r["kind"]: r["text"] for r in self.posts[-1][2]["segments"]["Study"]["access"]["reasons"]
+        texts = {r["kind"]: r["text"] for r in self.p.segment_status()["Study"]["access"]["reasons"]
                  if not r.get("timing")}
         self.assertEqual(texts, {"occupied": "someone may be in the room", "closed": "its doors are closed"})
         self.occ({"study": "occupied"})
         self.p.publish({}, "docked", None)
-        texts = {r["kind"]: r["text"] for r in self.posts[-1][2]["segments"]["Study"]["access"]["reasons"]}
+        texts = {r["kind"]: r["text"] for r in self.p.segment_status()["Study"]["access"]["reasons"]}
         self.assertEqual(texts["occupied"], "someone is in the room")
 
     def test_operator_hold_refuses_back_to_autopilot_before_any_change(self):
@@ -966,7 +966,7 @@ class Upstairs(unittest.TestCase):
         self.S("input_boolean.bedroom_guest", "on")
         self.p.operator_hold = "held by hand"
         self.p.publish({"operator_hold": True, "why": "held by hand"}, "docked", None)
-        access = self.posts[-1][2]["segments"]["Bedroom"]["access"]
+        access = self.p.segment_status()["Bedroom"]["access"]
         self.assertFalse(access["ok"])
         kinds = {r["kind"]: r for r in access["reasons"] if not r.get("timing")}
         self.assertEqual(set(kinds), {"operator_hold", "guest"})
@@ -974,7 +974,7 @@ class Upstairs(unittest.TestCase):
         self.p.operator_hold = None
         self.S("input_boolean.bedroom_guest", "off")
         self.p.publish({}, "docked", None)
-        access = self.posts[-1][2]["segments"]["Bath"]["access"]
+        access = self.p.segment_status()["Bath"]["access"]
         self.assertTrue(access["ok"])
         self.assertTrue(all(r.get("timing") for r in access["reasons"]))
 
@@ -985,15 +985,15 @@ class Upstairs(unittest.TestCase):
         self.settled_elsewhere(vacancy_s=12 * 60)
         self.p.D["occ_quiet_since"] = self.now[0] - 12 * 60
         self.p.publish({}, "docked", None)
-        self.assertEqual(self.posts[-1][2]["segments"]["Bath"]["access"]["reasons"], [])
+        self.assertEqual(self.p.segment_status()["Bath"]["access"]["reasons"], [])
         self.p.D["occ_quiet_since"] = self.now[0] - 4 * 60
         self.p.publish({}, "docked", None)
-        reasons = self.posts[-1][2]["segments"]["Bath"]["access"]["reasons"]
+        reasons = self.p.segment_status()["Bath"]["access"]["reasons"]
         self.assertEqual([r["text"] for r in reasons], ["upstairs quiet 4 of 10 min"])
         self.va.ROOM_LEVEL_REQUESTS = True
         self.button("map_vacant_on", ["Bath"], "vacant-bath")
         self.p.publish({}, "docked", None)
-        rows = self.posts[-1][2]["segments"]
+        rows = self.p.segment_status()
         self.assertEqual(rows["Bath"]["access"]["reasons"], [])
         self.assertEqual([r["kind"] for r in rows["Hall"]["access"]["reasons"]], ["presence"])
 
@@ -1003,14 +1003,14 @@ class Upstairs(unittest.TestCase):
         self.S("binary_sensor.study_bath_door", "off")
         self.occ({"hall": "occupied"})
         self.p.publish({}, "docked", None)
-        rows = self.posts[-1][2]["segments"]
+        rows = self.p.segment_status()
         self.assertTrue(rows["Study"]["summary"].startswith("Its doors are closed; "))
         self.assertIn("; waits: someone is on upstairs", rows["Study"]["summary"])
         self.assertEqual(rows["Bath"]["summary"][:1], rows["Bath"]["summary"][:1].upper())
         self.tidy["bedroom"] = {"state": "untidy"}                  # ha-5 20148: both reasons show, whichever wins why
         self.S("input_boolean.bedroom_guest", "on")
         self.p.publish({}, "docked", None)
-        row = self.posts[-1][2]["segments"]["Bedroom"]
+        row = self.p.segment_status()["Bedroom"]
         self.assertEqual(row["summary"].count(row["why"]), 1)
         self.assertIn("Messy (bedroom)", row["summary"])  # the reason why does not state still shows
 
@@ -1018,7 +1018,7 @@ class Upstairs(unittest.TestCase):
         self.va.SLEEP_PROTECTION = {"Bedroom": "binary_sensor.resting"}
         self.S("binary_sensor.resting", "on")
         self.p.publish({}, "docked", None)
-        sleep = [r for r in self.posts[-1][2]["segments"]["Bedroom"]["access"]["reasons"] if r["kind"] == "sleep"]
+        sleep = [r for r in self.p.segment_status()["Bedroom"]["access"]["reasons"] if r["kind"] == "sleep"]
         self.assertEqual([(r["entity"], r["toggle"]) for r in sleep], [("binary_sensor.resting", False)])
 
     def test_access_shows_floor_presence_as_timing_without_closing_the_room(self):
@@ -1026,13 +1026,13 @@ class Upstairs(unittest.TestCase):
         it delays the autopilot and Clean when vacant but does not stop a Clean now."""
         self.occ({"hall": "occupied"})
         self.p.publish({}, "docked", None)
-        access = self.posts[-1][2]["segments"]["Bath"]["access"]
+        access = self.p.segment_status()["Bath"]["access"]
         self.assertTrue(access["ok"])
         self.assertEqual([(r["kind"], r["timing"]) for r in access["reasons"]], [("presence", True)])
         self.assertTrue(access["reasons"][0]["text"].startswith("someone is on upstairs"))
         self.occ({}, fresh=False)                                       # tracker unavailable: named, fails closed
         self.p.publish({}, "docked", None)
-        reasons = self.posts[-1][2]["segments"]["Bath"]["access"]["reasons"]
+        reasons = self.p.segment_status()["Bath"]["access"]["reasons"]
         self.assertEqual([r["kind"] for r in reasons], ["presence"])
         self.assertIn("tracker unavailable", reasons[0]["text"])
 

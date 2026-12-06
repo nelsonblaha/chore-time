@@ -138,8 +138,23 @@ class Routes(unittest.TestCase):
     def st(self):
         return self.p.segment_status()
 
+    def pub(self):
+        """The newest autopilot sensor post (other sensors post in between; an unchanged sensor is not re-sent)."""
+        return [p_ for p_ in self.posts if p_[0] == self.va.PUBLISH][-1]
+
     def faults(self):
         return {f["segment"]: f for f in self.p.route_faults(self.st())}
+
+    def test_the_sensor_carries_only_the_room_fields_the_floorplan_reads(self):
+        # ha-5 21953 / ha-ui 22222: the full rows put upstairs at 18.5 KB, over the recorder's 16 KiB
+        self.untidy(*TILES)
+        self.run_until_start()
+        rows = self.pub()[2]["segments"]
+        self.assertTrue(rows)
+        for row in rows.values():
+            self.assertLessEqual(set(row), self.va.PUBLISHED_SEGMENT_FIELDS)
+            self.assertIn("summary", row)
+        self.assertIn("access", next(iter(self.st().values())))             # the planner itself keeps the full row
 
     # --- automatic runs -------------------------------------------------------------------------------------------
     def test_a_floor_whose_rooms_all_read_untidy_starts_nothing_even_with_unfinished_work(self):
@@ -151,7 +166,7 @@ class Routes(unittest.TestCase):
         self.assertFalse(any(row["eligible"] for row in st.values()))
         self.assertFalse(any(row.get("explore") for row in st.values()))       # no tidiness probe either
         self.assertEqual(self.faults(), {})                                    # nothing is proven tidy
-        self.assertIn("nothing due", self.posts[-1][2]["why"])
+        self.assertIn("nothing due", self.pub()[2]["why"])
 
     def test_an_untidy_dock_room_holds_the_whole_floor_with_no_exemption(self):
         self.untidy("back_hall")
@@ -196,7 +211,7 @@ class Routes(unittest.TestCase):
         self.S("sensor.dn_error", "main_brush_jammed")
         self.S("vacuum.dn", "idle")
         self.tick()
-        published = {f["segment"]: f for f in self.posts[-1][2]["route_faults"]}
+        published = {f["segment"]: f for f in self.pub()[2]["route_faults"]}
         self.assertEqual(sorted(published), ["Den", "Great"])
         self.assertEqual(published["Great"], {
             "segment": "Great", "spaces": ["great"], "names": ["Great"], "dock": "Back Hall",
@@ -205,7 +220,7 @@ class Routes(unittest.TestCase):
             "why": "the robot could go from Back Hall through Family (messy); it can't be kept to the clean way"})
         self.tidy["family"] = {"state": "tidy"}                                # clears as soon as that changes
         self.tick()
-        self.assertEqual(self.posts[-1][2]["route_faults"], [])
+        self.assertEqual(self.pub()[2]["route_faults"], [])
 
     def test_an_unavoidable_dirty_path_is_told_apart_from_an_unsteerable_risk(self):
         self.untidy("kitchen")
@@ -341,7 +356,7 @@ class Routes(unittest.TestCase):
                         pauses=[], saved={})
         self.untidy("family")
         self.assertNotIn("script.vacuum_clean_rooms", [svc for svc, _ in self.tick(301)])
-        self.assertIn("next group waiting", self.posts[-1][2]["why"])
+        self.assertIn("next group waiting", self.pub()[2]["why"])
         self.p.D.update(phase="resuming", gi=1, paused_at=self.now[0] - 60, resume_at=self.now[0] - 40)
         self.S("vacuum.dn", "paused")
         self.assertNotIn("vacuum.send_command", [svc for svc, _ in self.tick()])
@@ -393,7 +408,7 @@ class Routes(unittest.TestCase):
         held = self.tick(self.va.RESUME_QUIET_S + 1)
         self.assertNotIn("vacuum.send_command", [svc for svc, _ in held])
         self.assertEqual(self.p.D["phase"], "paused")
-        self.assertIn("not repeating the resume loop", self.posts[-1][2]["why"])
+        self.assertIn("not repeating the resume loop", self.pub()[2]["why"])
         self.assertEqual(self.H["input_text.dn_requests"]["state"], requests)
 
     def test_fresh_quality_scored_moving_route_evidence_keeps_normal_resume(self):
@@ -426,7 +441,7 @@ class Routes(unittest.TestCase):
         self.assertNotIn("vacuum.send_command", [svc for svc, _ in calls])
         self.assertNotIn("vacuum.return_to_base", [svc for svc, _ in calls])
         self.assertEqual(self.p.D["phase"], "paused")
-        self.assertIn("main_brush_jammed", self.posts[-1][2]["why"])
+        self.assertIn("main_brush_jammed", self.pub()[2]["why"])
 
     def test_a_tidiness_probe_saved_before_untidy_rooms_blocked_is_not_resumed_into_one(self):
         self.untidy("den")                                    # a dead end: only the target's own untidiness counts
@@ -441,7 +456,7 @@ class Routes(unittest.TestCase):
             {"mode": "smart_mode", "rooms": ["Kitchen"]}, {"mode": "smart_mode", "rooms": ["Den"]}])
         self.S("vacuum.dn", "docked")
         self.assertNotIn("script.vacuum_clean_rooms", [svc for svc, _ in self.tick(301)])
-        self.assertIn("next group waiting: Den: messy", self.posts[-1][2]["why"])
+        self.assertIn("next group waiting: Den: messy", self.pub()[2]["why"])
         self.va.UNTIDY_BLOCKS = False                         # a robot whose untidy rooms don't block may still probe
         self.assertFalse(self.p.room_holds(["Den"], explicit=False, explore=True))
 
@@ -470,8 +485,8 @@ class Routes(unittest.TestCase):
         for _ in range(120):                                                   # an hour off its dock
             self.tick()
         self.assertEqual(self.p.D["phase"], "running")
-        self.assertEqual(self.posts[-1][1], "running")
-        self.assertTrue(self.posts[-1][2]["why"].startswith(
+        self.assertEqual(self.pub()[1], "running")
+        self.assertTrue(self.pub()[2]["why"].startswith(
             "stopped in Back Hall after the robot reported error: the run ends once it is back on its dock"))
         self.S("vacuum.dn", "docked")
         self.S("binary_sensor.dn_cleaning", "off")

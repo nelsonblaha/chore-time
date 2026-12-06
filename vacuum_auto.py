@@ -235,6 +235,11 @@ RETRY_S = 30 * 60
 FAILED_START_S = 60          # a run whose robot cleaned for less than this gave up: a failed start, not "done"
 BACKOFF_S = (2 * 3600, 4 * 3600, 8 * 3600, 24 * 3600)   # after 1, 2, 3, 4+ failed starts in a row
 BETWEEN_QUIET_S = 5 * 60     # the next group of rooms needs 5 quiet minutes, not the 20 s a paused room needs to resume
+# The per-room fields the HA floorplan bundle reads (ha-ui 22222: Clean panel, chore map lens, Max+ status, map-v3).
+# The full row is ~1 KB a room: upstairs went to 18.5 KB, over the recorder's 16 KiB, and was warned on every 30 s
+# (ha-5 21953). segment_status() keeps everything for this process and its tests; only the sensor is trimmed.
+PUBLISHED_SEGMENT_FIELDS = frozenset(("rooms", "plan", "why", "summary", "last_completed", "last_full_power",
+                                      "eligible", "requested", "incomplete", "incomplete_since", "incomplete_why"))
 STRANDED_S = 30 * 60          # a run whose robot sits off its dock (stopped, faulted or offline) this long is over
 MAX_RUN_S = 3 * 3600         # a run older than this never launches another group (a stuck robot freed hours later goes home)
 HANDS_OFF = ("mapping",)     # robot statuses during which the autopilot sends nothing at all
@@ -3734,7 +3739,9 @@ class Pilot:
                  "incomplete": {"rooms": D.get("incomplete") or [], "since": D.get("incomplete_since"),
                                 "why": D.get("incomplete_why")},
                  "visits": {k: datetime.fromtimestamp(t).strftime("%a %H:%M") for k, t in D["visits"].items()},
-                 "segments": status, "route_faults": self.route_faults(status), "route_dock": DOCK_SEGMENT,
+                 "segments": {seg: {k: v for k, v in row.items() if k in PUBLISHED_SEGMENT_FIELDS}
+                              for seg, row in status.items()},
+                 "route_faults": self.route_faults(status), "route_dock": DOCK_SEGMENT,
                  "routes_seen": D.get("routes") or {},
                  "suction_now": ((self.get(VAC).get("attributes") or {}).get("fan_speed") or "unknown"
                                  if FULL_POWER_VACANCY else self.tier()),
